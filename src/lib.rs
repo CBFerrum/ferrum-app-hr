@@ -47,6 +47,7 @@ pub fn register(h: &mut HookRegistry) {
     expense::register(h);
     talent::register(h);
     roster::register(h);
+    h.add_event_sink(Arc::new(attendance::EdgePunches));
     overtime::register(h);
     h.register("EmployeeDocument", Arc::new(documents::DocumentHook));
     payroll::register(h);

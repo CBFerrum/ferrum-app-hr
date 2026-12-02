@@ -158,6 +158,7 @@
     - {name: log_type, type: select, options: [IN, OUT], in_list: true, in_filter: true}
     - {name: log_time, type: datetime, required: true, default_expr: now, in_list: true}
     - {name: device_id, type: data, label: Device / Location, in_list: true}
+    - {name: sent_late_minutes, type: int, read_only: true, no_copy: true, label: Sent Late (Minutes), description: "Minutes between the check-in and its arrival at the server: one made without a connection"}
     - {name: skip_auto_attendance, type: check}
     - {name: shift, type: link, to: ShiftType, read_only: true}
     - {name: attendance, type: link, to: Attendance, read_only: true, on_delete: set_null}

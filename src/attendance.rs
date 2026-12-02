@@ -466,10 +466,53 @@ impl DocHook for ShiftAssignmentHook {
 
 struct CheckinHook;
 
+/// Punches a clock on the shop's network reports through an Edge gateway: a definition or driver (in a pack, never in
+/// Rust) emits the event `attendance.punch` with `{user, at, kind}`, which arrives as the fact `ops.fact.edge.event`.
+/// Each becomes a check-in found by the device user id, as the system; a punch sent twice is one (the unique employee
+/// and time). A punch for a user id no employee has is logged and dropped, not retried. HR depends only on the topic.
+pub struct EdgePunches;
+
+#[async_trait]
+impl ferrum_kernel::EventSink for EdgePunches {
+    async fn on_event(&self, k: &ferrum_kernel::Kernel, ev: &ferrum_kernel::outbox::Event) -> Result<()> {
+        if ev.topic != "ops.fact.edge.event" || ev.payload["body"]["name"] != "attendance.punch" {
+            return Ok(());
+        }
+        let schema = k.registry.schema(ev.tenant_id).await?;
+        if schema.entity("EmployeeCheckin").is_none() {
+            return Ok(());
+        }
+        let (body, value) = (&ev.payload["body"], &ev.payload["body"]["value"]);
+        let at = value["at"].as_str().or(ev.payload["at"].as_str()).unwrap_or_default().to_string();
+        let mut punch = Doc::new();
+        set(&mut punch, "employee_device_id", value["user"].as_str().unwrap_or_default());
+        set(&mut punch, "log_time", at);
+        set(&mut punch, "log_type", value["kind"].as_str().filter(|k| ["IN", "OUT"].contains(k)).map(Value::from).unwrap_or_default());
+        set(&mut punch, "device_id", body["device"].clone());
+        let ctx = ferrum_kernel::Ctx::system(ev.tenant_id, schema);
+        match k.insert(&ctx, "EmployeeCheckin", punch).await {
+            Ok(_) | Err(Error::Conflict(_)) => Ok(()),
+            Err(Error::Validation(f)) if f.iter().any(|x| x.message.contains("already")) => Ok(()),
+            Err(e @ Error::Validation(_)) => {
+                tracing::warn!(tenant = %ev.tenant_id, fact = %ev.payload["fact"], "attendance punch not recorded: {e}");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[async_trait]
 impl DocHook for CheckinHook {
-    /// Devices know employees by their attendance device id.
+    /// Devices know employees by their attendance device id; a person checking in with neither (the browser, the
+    /// till's clock) is the employee who signs in with their address.
     async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
+        if id(doc, "employee").is_none() && s(doc, "employee_device_id").is_none() && !hc.ctx.is_system {
+            let me = hc.ctx.email.to_lowercase();
+            let found = find(hc.kernel, hc.ctx, hc.tx, "Employee", vec![Filter::eq("user", me)], None, 1).await?;
+            let e = found.first().ok_or_else(|| Error::field("employee", "you are not an employee of this workspace"))?;
+            doc.insert("employee".into(), e.get("id").cloned().unwrap_or_default());
+        }
         if id(doc, "employee").is_none()
             && let Some(dev) = s(doc, "employee_device_id")
         {
@@ -485,6 +528,7 @@ impl DocHook for CheckinHook {
         }
         let emp = stamp_company(hc, doc).await?;
         if let Some(emp) = emp {
+            own_time(hc, doc, &emp).await?;
             place_check(hc, doc, &emp).await?;
         }
         Ok(())
@@ -498,6 +542,27 @@ impl DocHook for CheckinHook {
         }
         Ok(())
     }
+}
+
+/// How far an employee's own new check-in (made on a phone, perhaps without a connection, and sent later) may be from
+/// the server's clock: not ahead of it by more than five minutes, not older than seven days; one sent three minutes or
+/// more after it was made records how late. HR and devices record any time.
+// ponytail: seven days fixed; the offline policy's hours if HR asks for it.
+async fn own_time(hc: &mut HookCtx<'_>, doc: &mut Doc, emp: &Doc) -> Result<()> {
+    if stored(hc, doc).await?.is_some() || !s(emp, "user").is_some_and(|u| u.eq_ignore_ascii_case(&hc.ctx.email)) {
+        return Ok(());
+    }
+    let Some(at) = s(doc, "log_time").and_then(|v| ferrum_kernel::value::parse_datetime(v).ok()) else { return Ok(()) };
+    let now = Utc::now();
+    if at > now + Duration::minutes(5) {
+        return Err(Error::field("log_time", "The time is ahead of the server's clock"));
+    }
+    if at < now - Duration::days(7) {
+        return Err(Error::field("log_time", "Too old to record from a device: ask HR or file an attendance request"));
+    }
+    let late = (now - at).num_minutes();
+    set(doc, "sent_late_minutes", if late >= 3 { json!(late) } else { Value::Null });
+    Ok(())
 }
 
 /// Metres between two points on the earth (haversine, mean radius).

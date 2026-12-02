@@ -46,8 +46,19 @@ async fn kernel() -> Arc<Kernel> {
     KERNEL
         .get_or_init(|| async {
             let url = std::env::var("FERRUM_HR_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_hr_test".into());
-            let db = Db::connect(DbConfig { url, max_connections: 24, ..Default::default() }).await.expect("connect");
-            sqlx::raw_sql("drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+            let db = Db::connect(DbConfig { url: url.clone(), max_connections: 24, ..Default::default() }).await.expect("connect");
+            sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;")
+                .execute(&db.pool)
+                .await
+                .expect("reset");
+            // The vault, open: a connection's secrets (the clock's token) are kept there.
+            let opener = ferrum_kernel::vault::Opener {
+                database_url: url.clone(),
+                file: "/nonexistent/root.key".into(),
+                kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+                ..Default::default()
+            };
+            ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
             let mut packages = ferrum_domain::packages().expect("platform packages");
             packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
             packages.extend(ferrum_app_hr::packages().expect("app packages"));
@@ -1559,6 +1570,213 @@ fn one_request_per_person_and_day() {
     });
 }
 
+// ───────────── clocks: the person's own check-in, Edge punches, a clock that calls in (S14-13) ─────────────
+
+async fn checkins_of(t: &T, emp: &Doc) -> Vec<Doc> {
+    t.list(&t.admin, "EmployeeCheckin", json!({"employee": emp["id"]})).await
+}
+
+/// An Edge fact `attendance.punch` as the operations ledger enqueues it, handled by the event sinks.
+async fn edge_punch(t: &T, user: &str, at: &str) {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    let fact = Uuid::now_v7();
+    let payload = json!({"fact": fact, "site": null, "kind": "edge.event", "at": at, "actor": null,
+        "body": {"device": Uuid::now_v7(), "name": "attendance.punch", "value": {"user": user, "at": at, "kind": "IN"}}});
+    ferrum_kernel::outbox::enqueue(&mut tx, t.tenant, "ops.fact.edge.event", None, Some(fact), payload).await.unwrap();
+    tx.commit().await.unwrap();
+    // Other scenarios' events share the outbox: dispatch until this tenant's own are processed, not on a count.
+    for _ in 0..600 {
+        t.k.dispatch_outbox_once().await.unwrap();
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let waiting: i64 = sqlx::query_scalar("select count(*) from outbox where tenant_id = $1 and topic = 'ops.fact.edge.event' and processed_at is null")
+            .bind(t.tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if waiting == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the punch was never handled");
+}
+
+#[test]
+fn self_checkin_finds_employee() {
+    run(async {
+        let t = T::new("hrck1").await;
+        let me = t.user("asha@hrck1.test", &["Employee"]).await;
+        let asha = t.employee("Asha", json!({"user": "asha@hrck1.test"})).await;
+        let made = t.ins(&me, "EmployeeCheckin", json!({"log_type": "IN"})).await;
+        assert_eq!(made["employee"], asha["id"], "the signed-in person's employee");
+        let stranger = t.user("guest@hrck1.test", &["Employee"]).await;
+        refused(t.try_ins(&stranger, "EmployeeCheckin", json!({"log_type": "IN"})).await, "you are not an employee of this workspace");
+    });
+}
+
+#[test]
+fn edge_punch_once() {
+    run(async {
+        let t = T::new("hrck2").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-7"})).await;
+        edge_punch(&t, "D-7", "2026-11-10T03:30:00Z").await;
+        edge_punch(&t, "D-7", "2026-11-10T03:30:00Z").await;
+        let got = checkins_of(&t, &asha).await;
+        assert_eq!(got.len(), 1, "one check-in for one punch sent twice: {got:?}");
+    });
+}
+
+#[test]
+fn edge_punch_unknown_user_recorded_failed() {
+    run(async {
+        let t = T::new("hrck3").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-7"})).await;
+        edge_punch(&t, "NOBODY", "2026-11-10T03:30:00Z").await;
+        assert!(checkins_of(&t, &asha).await.is_empty());
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let waiting: i64 = sqlx::query_scalar("select count(*) from outbox where tenant_id = $1 and topic = 'ops.fact.edge.event' and processed_at is null")
+            .bind(t.tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(waiting, 0, "dropped with a log line, not retried");
+    });
+}
+
+#[test]
+fn inbound_clock_maps_punch() {
+    run(async {
+        let t = T::new("hrck4").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-9"})).await;
+        let described = ferrum_app_hr::packages()
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| serde_json::to_value(&p.manifest).ok())
+            .flat_map(|m| m["connections"].as_array().cloned().unwrap_or_default())
+            .find(|c| c["name"] == "hr_attendance_device")
+            .expect("the package offers the clock");
+        let input: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "hr_attendance_device", "label": "Clock",
+            "description": described["description"], "secrets": {"token": "clock-Token-77"}, "enabled": true}))
+        .unwrap();
+        let id = t.k.save_connection_def(&t.admin, None, &input).await.expect("taken up");
+        let headers = std::collections::BTreeMap::from([("authorization".to_string(), "clock-Token-77".to_string())]);
+        let body = r#"{"punches": [{"user": "D-9", "time": "2026-11-10T09:00:00+05:30", "kind": "IN", "device": "front door"}]}"#;
+        t.k.connection_inbound(id, &headers, &std::collections::BTreeMap::new(), body.as_bytes()).await.expect("accepted");
+        // Only this workspace's queued jobs are made due, and only those not held by another run (never every workspace's).
+        let drain = || async {
+            for _ in 0..5 {
+                let mut tx = t.k.db.system_tx().await.unwrap();
+                sqlx::query("update job set run_at = now() where tenant_id = $1 and id in (select id from job where tenant_id = $1 and status = 'queued' for update skip locked)")
+                    .bind(t.tenant)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                while t.k.run_jobs_once(4).await.unwrap() > 0 {}
+            }
+        };
+        drain().await;
+        let got = checkins_of(&t, &asha).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let one = t.get("EmployeeCheckin", uid(&got[0])).await;
+        assert_eq!((one["log_type"].clone(), one["device_id"].clone()), (json!("IN"), json!("front door")));
+        assert!(
+            t.k.connection_inbound(id, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new(), body.as_bytes()).await.is_err(),
+            "no token, refused"
+        );
+    });
+}
+
+// ───────────── checking in without a connection (S13-A2, server half) ─────────────
+
+async fn own_checkin(t: &T, me: &Ctx, at: chrono::DateTime<chrono::Utc>) -> ferrum_kernel::Result<Doc> {
+    t.try_ins(me, "EmployeeCheckin", json!({"log_type": "IN", "log_time": at.to_rfc3339()})).await
+}
+
+#[test]
+fn an_own_check_in_ahead_of_the_clock_is_refused() {
+    run(async {
+        let t = T::new("hrof1").await;
+        let me = t.user("asha@hrof1.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof1.test"})).await;
+        refused(own_checkin(&t, &me, chrono::Utc::now() + chrono::Duration::minutes(20)).await, "ahead of the server's clock");
+    });
+}
+
+#[test]
+fn an_own_check_in_older_than_7_days_is_refused() {
+    run(async {
+        let t = T::new("hrof2").await;
+        let me = t.user("asha@hrof2.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof2.test"})).await;
+        refused(own_checkin(&t, &me, chrono::Utc::now() - chrono::Duration::days(8)).await, "Too old to record from a device");
+    });
+}
+
+#[test]
+fn hr_may_record_any_time() {
+    run(async {
+        let t = T::new("hrof3").await;
+        let hr = t.user("hr@hrof3.test", &["HR Manager"]).await;
+        let asha = t.employee("Asha", json!({})).await;
+        let old = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        let made = t.ins(&hr, "EmployeeCheckin", json!({"employee": asha["id"], "log_type": "IN", "log_time": old})).await;
+        assert!(made["sent_late_minutes"].is_null());
+    });
+}
+
+#[test]
+fn a_late_check_in_records_its_minutes() {
+    run(async {
+        let t = T::new("hrof4").await;
+        let me = t.user("asha@hrof4.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof4.test"})).await;
+        let late = own_checkin(&t, &me, chrono::Utc::now() - chrono::Duration::minutes(45)).await.expect("recorded");
+        let minutes = late["sent_late_minutes"].as_i64().expect("minutes");
+        assert!((44..=46).contains(&minutes), "{minutes}");
+        let now = own_checkin(&t, &me, chrono::Utc::now()).await.expect("recorded");
+        assert!(now["sent_late_minutes"].is_null(), "on time");
+    });
+}
+
+#[test]
+fn the_place_is_judged_by_the_position_taken() {
+    run(async {
+        let t = T::new("hrof5").await;
+        let me = t.user("asha@hrof5.test", &["Employee"]).await;
+        let office = t
+            .ins(
+                &t.admin,
+                "Branch",
+                json!({"branch_name": "Office", "latitude": "12.9716", "longitude": "77.5946", "radius": 200, "check_in_place_rule": "Warn"}),
+            )
+            .await;
+        t.employee("Asha", json!({"user": "asha@hrof5.test", "branch": office["id"]})).await;
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
+        let inside =
+            t.ins(&me, "EmployeeCheckin", json!({"log_type": "IN", "log_time": at, "latitude": "12.9717", "longitude": "77.5947", "accuracy": "10"})).await;
+        assert_eq!(
+            (inside["place_check"].clone(), inside["sent_late_minutes"].as_i64().is_some()),
+            (json!("Inside"), true),
+            "sent late, judged where it was made"
+        );
+    });
+}
+
+#[test]
+fn a_repeat_is_one_check_in() {
+    run(async {
+        let t = T::new("hrof6").await;
+        let me = t.user("asha@hrof6.test", &["Employee"]).await;
+        let asha = t.employee("Asha", json!({"user": "asha@hrof6.test"})).await;
+        let at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        own_checkin(&t, &me, at).await.expect("first");
+        assert!(matches!(own_checkin(&t, &me, at).await, Err(Error::Conflict(_))), "the same moment again is the same check-in");
+        assert_eq!(t.list(&t.admin, "EmployeeCheckin", json!({"employee": asha["id"]})).await.len(), 1);
+    });
+}
+
 async fn opening(t: &T, closes_on: chrono::NaiveDate) -> Doc {
     let eng = t.ins(&t.admin, "Designation", json!({"designation_name": format!("Engineer {closes_on}")})).await;
     t.ins(&t.admin, "JobOpening", json!({"job_title": "Backend Engineer", "company": t.c(), "designation": eng["id"], "closes_on": closes_on.to_string()}))
@@ -2777,7 +2995,9 @@ async fn attendance_scenario() {
         .await;
     refused(t.try_ins(&device, "EmployeeCheckin", json!({"employee_device_id": "ZZ", "log_time": "2026-09-01T09:05:00+05:30"})).await, "no employee");
     let punch = |emp: &Doc, ty: &str, at: &str| json!({"employee": emp["id"], "log_type": ty, "log_time": at});
-    let a_out = t.ins(&alice, "EmployeeCheckin", punch(&a, "OUT", "2026-09-01T18:02:00+05:30")).await;
+    // S13-A2 (the lead, 2 Dec): "the seven-day check-in rule applies to every caller, screens and the API alike (one path
+    // for people and agents)": a September punch is HR's to record now, no longer Alice's own.
+    let a_out = t.ins(&hr, "EmployeeCheckin", punch(&a, "OUT", "2026-09-01T18:02:00+05:30")).await;
     forbidden(t.try_ins(&alice, "EmployeeCheckin", punch(&b, "IN", "2026-09-01T09:00:00+05:30")).await);
     for p in [
         punch(&a, "IN", "2026-09-02T09:00:00+05:30"),
@@ -6103,24 +6323,28 @@ async fn place_scenario() {
         .ins(&t.admin, "Branch", json!({"branch_name": "Plant", "latitude": "10.5", "longitude": "20.25", "radius": 200, "check_in_place_rule": "Refuse"}))
         .await;
     let emp = t.employee("Geo", json!({"user": "geo@hrgeo.test", "branch": site["id"]})).await;
+    // S13-A2 (the lead, 2 Dec): "the seven-day check-in rule applies to every caller, screens and the API alike (one path
+    // for people and agents)": her own check-ins are of the last few days, not fixed November dates.
+    let day = |back: i64| (chrono::Utc::now() - chrono::Duration::days(back)).format("%Y-%m-%d").to_string();
+    let (d2, d3, d4, d5) = (format!("{}T09:00:00Z", day(4)), format!("{}T09:00:00Z", day(3)), day(2), format!("{}T09:00:00Z", day(1)));
     let punch = |time: &str, extra: Value| {
         let mut v = obj(json!({"employee": emp["id"], "log_type": "IN", "log_time": time}));
         v.extend(obj(extra));
         Value::Object(v)
     };
     let inside = t
-        .ins(&me, "EmployeeCheckin", punch("2026-11-02T09:00:00Z", json!({"latitude": "10.5009", "longitude": "20.25", "accuracy": "15", "photo": "https://files.example.test/selfie.jpg", "device_mark": "browser"})))
+        .ins(&me, "EmployeeCheckin", punch(&d2, json!({"latitude": "10.5009", "longitude": "20.25", "accuracy": "15", "photo": "https://files.example.test/selfie.jpg", "device_mark": "browser"})))
         .await;
     assert_eq!((inside["place_check"].clone(), dec(&inside["distance"])), (json!("Inside"), n("85")), "100 m less 15 m of accuracy");
-    refused(t.try_ins(&me, "EmployeeCheckin", punch("2026-11-03T09:00:00Z", json!({"latitude": "10.51", "longitude": "20.25"}))).await, "1112 metres away");
-    refused(t.try_ins(&me, "EmployeeCheckin", punch("2026-11-04T09:00:00Z", json!({}))).await, "without a position");
+    refused(t.try_ins(&me, "EmployeeCheckin", punch(&d3, json!({"latitude": "10.51", "longitude": "20.25"}))).await, "1112 metres away");
+    refused(t.try_ins(&me, "EmployeeCheckin", punch(&format!("{d4}T09:00:00Z"), json!({}))).await, "without a position");
     // HR records a punch without a position.
-    let by_hr = t.ins(&t.admin, "EmployeeCheckin", punch("2026-11-04T09:05:00Z", json!({}))).await;
+    let by_hr = t.ins(&t.admin, "EmployeeCheckin", punch(&format!("{d4}T09:05:00Z"), json!({}))).await;
     assert!(by_hr["place_check"].is_null());
     // The shift only warns: outside is kept and marked.
     let shift = t.ins(&t.admin, "ShiftType", json!({"shift_name": "Field", "start_time": "09:00", "end_time": "18:00", "check_in_place_rule": "Warn"})).await;
     t.k.update(&t.admin, "Employee", uid(&emp), obj(json!({"default_shift": shift["id"]})), None).await.unwrap();
-    let outside = t.ins(&me, "EmployeeCheckin", punch("2026-11-05T09:00:00Z", json!({"latitude": "10.51", "longitude": "20.25"}))).await;
+    let outside = t.ins(&me, "EmployeeCheckin", punch(&d5, json!({"latitude": "10.51", "longitude": "20.25"}))).await;
     assert_eq!(outside["place_check"], json!("Outside"));
 }
 
