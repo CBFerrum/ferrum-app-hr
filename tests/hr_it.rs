@@ -1693,6 +1693,50 @@ fn the_people_directory_operation_shows_members_the_directory_and_addresses_only
     });
 }
 
+/// hr-amount-precision: an amount a person types on a claim, an advance or a payment is refused where it is typed when
+/// it is finer than the company's currency (INR, two decimals), not by the journal later on a field they never named.
+#[test]
+fn amounts_finer_than_the_currency_are_refused_where_they_are_typed() {
+    run(async {
+        let t = T::new("hrprec").await;
+        let hr = t.user("hr@hrprec.test", &["HR Manager"]).await;
+        let me = t.user("me@hrprec.test", &["Employee"]).await;
+        let e = t.employee("Eli", json!({"user": "me@hrprec.test"})).await;
+        let food = t.one("ExpenseClaimType", json!({"expense_type": "Food"})).await;
+        let line = |amount: &str| json!({"expense_date": "2026-10-20", "expense_type": food["id"], "amount": amount});
+        let claim = |extra: Value| {
+            let mut v = obj(json!({"employee": e["id"], "posting_date": "2026-10-20", "expenses": [line("300")]}));
+            v.extend(obj(extra));
+            Value::Object(v)
+        };
+        for (extra, field) in [
+            (json!({"expenses": [line("100.005")]}), "amount"),
+            (
+                json!({"expenses": [{"expense_date": "2026-10-20", "expense_type": food["id"], "amount": "300", "sanctioned_amount": "250.505"}]}),
+                "sanctioned_amount",
+            ),
+            (json!({"taxes": [{"account_head": t.account("Input Tax").await, "description": "GST", "tax_amount": "1.234"}]}), "tax_amount"),
+        ] {
+            let got = t.try_ins(&me, "ExpenseClaim", claim(extra.clone())).await;
+            refused(got, field);
+            let again = t.try_ins(&me, "ExpenseClaim", claim(extra)).await.map_err(|e| describe(&e)).unwrap_err();
+            assert!(again.contains("more decimals than INR has (2)"), "{field}: {again}");
+        }
+        let ok = t.ins(&me, "ExpenseClaim", claim(json!({"expenses": [line("100.50")]}))).await;
+        assert_eq!(dec(&ok["total_claimed_amount"]), n("100.50"), "at the precision, taken as typed");
+
+        refused(
+            t.try_ins(&me, "EmployeeAdvance", json!({"employee": e["id"], "purpose": "Visit", "advance_amount": "5000.001"})).await,
+            "more decimals than INR has (2)",
+        );
+        let adv = t.ins(&me, "EmployeeAdvance", json!({"employee": e["id"], "purpose": "Visit", "advance_amount": "5000"})).await;
+        let adv = t.submit(&hr, "EmployeeAdvance", uid(&adv)).await;
+        refused(t.k.run_action(&hr, "EmployeeAdvance", uid(&adv), "make_payment_entry", json!({"amount": "10.005"})).await, "more decimals than INR has (2)");
+        let pay = t.act(&hr, "EmployeeAdvance", uid(&adv), "make_payment_entry", json!({"amount": "10.50"})).await;
+        assert_eq!(pay["docstatus"], json!(0), "an amount at the precision makes the draft");
+    });
+}
+
 #[test]
 fn recruitment_lifecycle_and_appraisal() {
     run(talent_scenario());
