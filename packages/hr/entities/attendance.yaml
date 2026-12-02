@@ -27,6 +27,7 @@
       permission: write
       params:
         - {name: weekday, type: select, options: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday], label: Weekday, description: "The list's weekly off when empty"}
+        - {name: weekdays, type: list, of: select, options: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday], max_items: 7, label: Weekdays, description: "Several weekdays at once, beside the one above"}
       contract:
         effect: transactional_action
         completion: "Every date of the weekday inside the list's range is on the list as a weekly off"
@@ -333,6 +334,7 @@
         - {name: to_date, type: date, label: To, required: true}
         - {name: company, type: link, to: Company, label: Company, description: "Its active employees are allocated; your default company when empty"}
         - {name: carry_forward, type: select, options: ["No", "Yes"], label: Carry Forward, description: "Add what each employee's last allocation of the type has left"}
+        - {name: employees, type: list, of: link, to: Employee, label: Employees, description: "Only these employees, instead of the company's active ones"}
       contract:
         effect: transactional_action
         completion: "A submitted leave allocation exists for each active employee of the company and each line granted at once; employees who already had one are skipped"

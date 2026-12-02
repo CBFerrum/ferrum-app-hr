@@ -1737,6 +1737,33 @@ fn amounts_finer_than_the_currency_are_refused_where_they_are_typed() {
     });
 }
 
+/// declare-lists: a list parameter as declared reaches the handler; an item of another kind, a list too long or a
+/// single value where a list is declared is refused before it.
+#[test]
+fn list_parameters_reach_their_handlers_as_declared() {
+    run(async {
+        let t = T::new("hrlists").await;
+        let hr = t.user("hr@hrlists.test", &["HR Manager", "HR User"]).await;
+        let a = t.employee("Ana", json!({})).await;
+        t.employee("Bo", json!({})).await;
+        let list = t.ins(&t.admin.clone(), "HolidayList", json!({"holiday_list_name": "Lists", "from_date": "2026-01-01", "to_date": "2026-01-31"})).await;
+        let after = t.act(&t.admin.clone(), "HolidayList", uid(&list), "add_weekly_offs", json!({"weekdays": ["Sunday"]})).await;
+        assert_eq!(after["total_holidays"], json!(4), "the four Sundays of January 2026");
+        for bad in [json!({"weekdays": ["Funday"]}), json!({"weekdays": "Sunday"}), json!({"weekdays": ["Sunday"; 8]})] {
+            let got = t.k.run_action(&t.admin, "HolidayList", uid(&list), "add_weekly_offs", bad.clone()).await;
+            refused(got, "weekdays");
+        }
+        let leave = t.one("LeaveType", json!({"leave_type_name": "Casual Leave"})).await;
+        let policy =
+            t.ins(&hr, "LeavePolicy", json!({"title": "Lists", "leave_policy_details": [{"leave_type": leave["id"], "annual_allocation": "12"}]})).await;
+        let only = json!({"from_date": "2026-01-01", "to_date": "2026-12-31", "employees": [a["id"]]});
+        let done = t.act(&hr, "LeavePolicy", uid(&policy), "assign_allocations", only).await;
+        assert_eq!(done["created"], json!(1), "only the employee listed: {done}");
+        let wrong = json!({"from_date": "2026-01-01", "to_date": "2026-12-31", "employees": ["not an id"]});
+        refused(t.k.run_action(&hr, "LeavePolicy", uid(&policy), "assign_allocations", wrong).await, "employees");
+    });
+}
+
 #[test]
 fn recruitment_lifecycle_and_appraisal() {
     run(talent_scenario());
@@ -3487,9 +3514,11 @@ async fn retire_scenario() {
     };
     for (entity, action, names) in [
         ("JobOffer", "make_employee", &["date_of_joining", "user"][..]),
-        ("LeavePolicy", "assign_allocations", &["from_date", "to_date", "company", "carry_forward"]),
+        // declare-lists (queue/hr.md, 20 Nov): "declare every list and row parameter BEFORE the platform starts refusing
+        // undeclared ones": the employees and weekdays lists these handlers read are declared beside the others.
+        ("LeavePolicy", "assign_allocations", &["from_date", "to_date", "company", "carry_forward", "employees"]),
         ("LeavePolicy", "accrue", &["on"]),
-        ("HolidayList", "add_weekly_offs", &["weekday"]),
+        ("HolidayList", "add_weekly_offs", &["weekday", "weekdays"]),
         ("ShiftType", "mark_attendance", &["up_to"]),
         ("ExpenseClaim", "make_payment_entry", &["amount", "bank_account", "posting_date", "submit"]),
         ("EmployeeAdvance", "make_payment_entry", &["amount", "bank_account", "posting_date", "submit"]),
