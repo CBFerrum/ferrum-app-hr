@@ -1648,8 +1648,11 @@ fn the_people_directory_operation_shows_members_the_directory_and_addresses_only
         t.k.update(&t.admin, "Employee", uid(&gone), obj(json!({"status": "Inactive"})), None).await.expect("inactive");
         let ask = |params: Value| ferrum_kernel::capability::Invocation::new("hr.company.people", json!({"id": t.c(), "params": params}));
 
-        // A member with only the Employee role gets the directory's fields, sorted by name, and no sign-in address.
-        let seen = t.k.invoke(&me, ask(json!({}))).await.expect("a member reads the directory").result;
+        // A workspace role naming the action is enough: no read on Company or on any employee (Intranet's members). It
+        // gets the directory's fields, sorted by name, and no sign-in address.
+        own_role(&t, "Reader Of News", json!([{"entity": "Company", "actions": ["people"]}])).await;
+        let reader = t.user("reader@hrpeople.test", &["Reader Of News"]).await;
+        let seen = t.k.invoke(&reader, ask(json!({}))).await.expect("a role naming the action reads the directory").result;
         assert_eq!(seen["truncated"], json!(false));
         let names: Vec<&str> = seen["people"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["Asha Test", "Bina Test"], "active only, by name: {seen}");
@@ -1675,19 +1678,15 @@ fn the_people_directory_operation_shows_members_the_directory_and_addresses_only
             assert_eq!(t.k.invoke(&hr, ask(bad.clone())).await.map_err(|e| e.code()).unwrap_err(), "validation_failed", "{bad}");
         }
 
-        // A member of the workspace with no grant, and a portal person, are refused.
+        // A member of the workspace with no grant, the Employee role alone (until a package role may name the action), and a
+        // portal person, are refused.
         assert_eq!(t.k.invoke(&nobody, ask(json!({}))).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
+        assert_eq!(t.k.invoke(&me, ask(json!({}))).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
         let id = t.k.create_user(&t.admin, "cy@cust.test", "Cy", None, &[], false).await.expect("user");
         t.k.set_user_kind(&t.admin, id, "portal").await.expect("portal");
         let cy = t.k.load_ctx(t.tenant, id, None, "it".into()).await.expect("ctx");
         assert_eq!(t.k.invoke(&cy, ask(json!({}))).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
 
-        // A workspace role naming the action is enough: no read on Company or on any employee (Intranet's members).
-        own_role(&t, "Reader Of News", json!([{"entity": "Company", "actions": ["people"]}])).await;
-        let reader = t.user("reader@hrpeople.test", &["Reader Of News"]).await;
-        let got = t.k.invoke(&reader, ask(json!({}))).await.expect("a role naming the action").result;
-        assert_eq!(got["people"].as_array().unwrap().len(), 2);
-        assert!(got["people"][0].get("user").is_none(), "{got}");
         let c = t.k.catalog(&t.admin).into_iter().find(|c| c.id == "hr.company.people").expect("offered");
         assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("query"));
     });

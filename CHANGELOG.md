@@ -9,8 +9,8 @@ answers the company's active employees by name, at most a limit (500 unless give
 department, branch or designation (names, letter case aside) and by part of the name: each with name, designation,
 department, branch, manager and work email, never phone, dates, pay or other records' ids. The sign-in address comes
 only to a caller who reads it on every employee (HR managers and users, administrators, the system). Anyone who reads
-Companies may ask, and the Employee role through a rule naming the action; a portal person never. Intranet's roles get
-it from Intranet's connector package.
+Companies may ask, and any workspace role whose rule names the action; a portal person never. A package's role (the
+Employee role, Intranet's) cannot name it until the platform's catalog sees actions that overlays add.
 
 ## 0.25.2
 

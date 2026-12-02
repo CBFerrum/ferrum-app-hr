@@ -27,7 +27,9 @@ overlays:
             returns: {type: object, properties: {employee: {type: [string, "null"], format: uuid}}}
             completion: "The id of this company's employee who signs in with this email, or null when there is none; no other field of the employee"
       # The people directory for other apps (Intranet's directory and audiences; src/people.rs, `directory`). Who may ask:
-      # read on Company, or a rule naming the action (the Employee role here; Intranet's roles in its connector package).
+      # read on Company, or a workspace role's rule naming the action. A package role cannot name it yet: the catalog checks
+      # a role's `actions` against entities without the actions overlays add (Ferrum catalog.rs `seen_by`), so the Employee
+      # role (and Intranet's roles) get it once the platform sees them.
       # The sign-in address only to a caller who reads it on every employee.
       - op: add_action
         action:
@@ -327,8 +329,6 @@ roles:
       - {entity: Branch, read: true}
       - {entity: AppraisalCycle, read: true}
       - {entity: JobOpening, read: true}
-      # The people directory, as the directory page shows it to every employee (src/people.rs, `directory`).
-      - {entity: Company, actions: [people]}
   - name: Leave Approver
     description: Approves or rejects the leave applications and attendance requests routed to them.
     permissions:
