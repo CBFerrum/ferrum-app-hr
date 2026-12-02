@@ -14,7 +14,33 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) fn register(h: &mut HookRegistry) {
-    h.register("OvertimeRequest", Arc::new(OvertimeHook));
+    h.register("OvertimeRequest", Arc::new(OvertimeHook)).register("OvertimeRule", Arc::new(RuleHook));
+}
+
+/// Whether the rule pays through payroll rather than crediting time off.
+fn pays(rule: &Doc) -> bool {
+    s(rule, "compensation") == Some("Pay")
+}
+
+/// A rule that pays needs Payroll, and an earning to pay as.
+struct RuleHook;
+
+#[async_trait]
+impl DocHook for RuleHook {
+    async fn validate(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
+        if !pays(doc) {
+            return Ok(());
+        }
+        if hc.ctx.schema.entity("AdditionalSalary").is_none() {
+            return Err(Error::field("compensation", "overtime is paid through payroll: install Payroll first"));
+        }
+        if let Some(c) = crate::lookup(hc, "SalaryComponent", id(doc, "pay_salary_component")).await?
+            && s(&c, "component_type") != Some("Earning")
+        {
+            return Err(Error::field("pay_salary_component", "must be an earning"));
+        }
+        Ok(())
+    }
 }
 
 struct OvertimeHook;
@@ -122,6 +148,9 @@ impl DocHook for OvertimeHook {
         let Some(rule) = crate::lookup(hc, "OvertimeRule", id(doc, "rule")).await? else {
             return Err(Error::field("work_date", "no overtime rule covers that day"));
         };
+        if pays(&rule) && hc.ctx.schema.entity("AdditionalSalary").is_none() {
+            return Err(Error::field("work_date", "the rule covering that day pays through payroll, which is not installed"));
+        }
         let hours = d(doc, "hours");
         let worked = recorded(hc, &rule, emp, day).await?;
         if hours > worked {
@@ -179,6 +208,17 @@ impl DocHook for OvertimeHook {
             let sctx = sys(hc.ctx);
             hc.kernel.get_tx(&sctx, hc.tx, "Employee", emp, true).await?;
             let rule = crate::lookup(hc, "OvertimeRule", id(doc, "rule")).await?.ok_or_else(|| Error::field("rule", "the rule is gone"))?;
+            if pays(&rule) {
+                // Paid once: made in the approval's transaction, which the workflow takes once.
+                let (paid_by, amount) = crate::payroll::overtime_pay::pay(hc, doc, &rule).await?;
+                set(&mut v, "status", "Approved");
+                set(&mut v, "pay_amount", money(amount));
+                set(&mut v, "pay_additional_salary", paid_by.to_string());
+                values.insert("outcome".into(), json!("paid"));
+                values.insert("amount".into(), json!(amount.to_string()));
+                hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "OvertimeRequest", me, v).await?;
+                return tell(hc, "OvertimeRequest", doc, "hr.overtime_decided", &["field:employee_user"], values).await;
+            }
             let leave_type = id(&rule, "leave_type").ok_or_else(|| Error::field("rule", "names no leave type"))?;
             let per_day = d(&rule, "hours_per_day").max(Decimal::new(5, 1));
             let days = (d(doc, "hours") * d(&rule, "multiplier").max(Decimal::ONE) / per_day).round_dp(2);
@@ -233,6 +273,9 @@ impl DocHook for OvertimeHook {
     async fn on_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let me = id(doc, "id").ok_or_else(|| Error::internal("overtime request without id"))?;
         let now = stored(hc, doc).await?.unwrap_or_else(|| doc.clone());
+        if s(&now, "status") == Some("Approved") && id(&now, "pay_additional_salary").is_some() {
+            crate::payroll::overtime_pay::take_back(hc, &now).await?;
+        }
         if s(&now, "status") == Some("Approved")
             && let Some(a) = id(&now, "leave_allocation")
         {

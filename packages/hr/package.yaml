@@ -531,15 +531,15 @@ messages:
   - key: hr.overtime_decided
     label: Overtime decided
     entity: OvertimeRequest
-    values: [outcome, days]
+    values: [outcome, days, amount]
     languages:
       en:
         email:
           subject: "Your overtime on {{ doc.work_date }}"
-          body: "<p>{% if values.outcome == 'approved' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.days }} days of time off are credited.{% else %}Your overtime on {{ doc.work_date }} was rejected.{% endif %}</p>"
+          body: "<p>{% if values.outcome == 'approved' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.days }} days of time off are credited.{% endif %}{% if values.outcome == 'paid' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.amount }} is added to your next pay.{% endif %}{% if values.outcome == 'rejected' %}Your overtime on {{ doc.work_date }} was rejected.{% endif %}</p>"
         inapp:
           title: "Your overtime on {{ doc.work_date }}"
-          text: "{% if values.outcome == 'approved' %}Approved: {{ values.days }} days of time off.{% else %}Rejected.{% endif %}"
+          text: "{% if values.outcome == 'approved' %}Approved: {{ values.days }} days of time off.{% endif %}{% if values.outcome == 'paid' %}Approved: {{ values.amount }} with your next pay.{% endif %}{% if values.outcome == 'rejected' %}Rejected.{% endif %}"
   - key: hr.letter_issued
     label: Letter or certificate sent
     values: [serial]

@@ -9,6 +9,17 @@ overlays:
   - entity: Company
     ops:
       - {op: add_field, field: {name: pay_exclude_holidays_from_working_days, type: check, label: Exclude Holidays from Working Days, description: "Off: every day of the payroll period is a working day"}}
+  # Overtime paid through payroll (hr-10; src/payroll/overtime_pay.rs): the hourly rate is the base of the salary structure
+  # assignment in force on the day divided by the rule's hours in a pay period; the amount, hours x multiplier x rate, is
+  # rounded to the company currency's precision and paid as one additional salary in the first period not yet paid.
+  - entity: OvertimeRule
+    ops:
+      - {op: add_field, field: {name: pay_salary_component, type: link, to: SalaryComponent, link_filters: {component_type: Earning, disabled: false}, required_if: "doc.compensation == 'Pay'", visible_if: "doc.compensation == 'Pay'", label: Paid As, description: "The earning the overtime is paid as"}}
+      - {op: add_field, field: {name: pay_hours_per_period, type: decimal, min: "1", required_if: "doc.compensation == 'Pay'", visible_if: "doc.compensation == 'Pay'", label: Hours in a Pay Period, description: "The hourly rate is the base of the salary structure assignment in force on the day divided by this (e.g. 208 for 26 days of 8 hours a month)"}}
+  - entity: OvertimeRequest
+    ops:
+      - {op: add_field, field: {name: pay_amount, type: currency, read_only: true, no_copy: true, label: Paid, description: "Hours x multiplier x the hourly rate, at the currency's precision"}}
+      - {op: add_field, field: {name: pay_additional_salary, type: link, to: AdditionalSalary, read_only: true, no_copy: true, label: Paid Through}}
 
 modules:
   - name: payroll

@@ -1821,6 +1821,11 @@ fn benefits() {
 }
 
 #[test]
+fn overtime_paid_through_payroll() {
+    run(overtime_pay_scenario());
+}
+
+#[test]
 fn pay_that_repeats() {
     run(repeats_scenario());
 }
@@ -5300,6 +5305,109 @@ async fn benefits_scenario() {
     t.k.erase_personal_data(&t.admin, "asha@hrben.test", "erasure request").await.expect("erased");
     let gone = t.get("BenefitEnrolment", uid(&en)).await;
     assert_eq!((gone["dependants"].clone(), dec(&gone["employee_contribution"])), (json!([]), n("900")));
+}
+
+/// hr-10: overtime under a rule that pays: one additional salary per approved request, hours x multiplier x (the
+/// assignment's base / the rule's hours in a pay period) at the currency's precision, in the first period not yet paid;
+/// taken back by cancelling the request until a slip paid it.
+async fn overtime_pay_scenario() {
+    let p = P::new("hrotp").await;
+    let t = &p.t;
+    let maya = t.user("maya@hrotp.test", &["Employee", "Leave Approver"]).await;
+    let me = t.user("asha@hrotp.test", &["Employee"]).await;
+    let him = t.user("ravi@hrotp.test", &["Employee"]).await;
+    let day = t.ins(&t.admin, "ShiftType", json!({"shift_name": "Day", "start_time": "09:00", "end_time": "17:00"})).await;
+    let boss = t.employee("Maya", json!({"user": "maya@hrotp.test"})).await;
+    let asha = p.hire("Asha", "100000").await;
+    t.k.update(&t.admin, "Employee", uid(&asha), obj(json!({"user": "asha@hrotp.test", "reports_to": boss["id"], "default_shift": day["id"]})), None)
+        .await
+        .expect("Asha");
+    let ravi = t.employee("Ravi", json!({"user": "ravi@hrotp.test", "reports_to": boss["id"], "default_shift": day["id"]})).await;
+    let ot = t
+        .ins(
+            &p.pm,
+            "SalaryComponent",
+            json!({"component_name": "Overtime", "abbr": "OT", "component_type": "Earning", "depends_on_payment_days": false, "is_tax_applicable": true}),
+        )
+        .await;
+    let ded = t.one("SalaryComponent", json!({"abbr": "PF"})).await;
+    let rule = |extra: Value| {
+        let mut v = obj(json!({"rule_name": "Paid overtime", "company": t.c(), "day_kind": "Working Day", "compensation": "Pay", "multiplier": "1.5",
+                               "pay_salary_component": ot["id"], "pay_hours_per_period": "208"}));
+        v.extend(obj(extra));
+        Value::Object(v)
+    };
+    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"pay_salary_component": ded["id"]}))).await, "must be an earning");
+    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"compensation": "Time Off"}))).await, "leave_type");
+    t.ins(&t.admin, "OvertimeRule", rule(json!({}))).await;
+    let worked = |e: &Doc, on: &str| {
+        let v = json!({"employee": e["id"], "attendance_date": on, "status": "Present", "shift": day["id"], "working_hours": "11"});
+        async move { t.ins_submit(&t.admin, "Attendance", v).await }
+    };
+    let ask = |who: &Ctx, e: &Doc, on: &str, hours: &str| {
+        let (who, v) = (who.clone(), json!({"employee": e["id"], "work_date": on, "hours": hours}));
+        async move { t.ins(&who, "OvertimeRequest", v).await }
+    };
+    let paid_by = |r: &Doc| {
+        let number = r["number"].clone();
+        let e = r["employee"].clone();
+        async move {
+            let mut out = Vec::new();
+            for a in t.list(&t.admin, "AdditionalSalary", json!({"employee": e})).await {
+                let a = t.get("AdditionalSalary", uid(&a)).await;
+                if a["ref_docname"] == number {
+                    out.push(a);
+                }
+            }
+            out
+        }
+    };
+    for on in ["2026-09-14", "2026-09-15", "2026-09-16"] {
+        worked(&asha, on).await;
+    }
+    worked(&ravi, "2026-09-14").await;
+
+    // Approved: 2 h x 1.5 x 100,000 / 208 = 1,442.3077 is paid as 1,442.31 with September, once.
+    let r1 = ask(&me, &asha, "2026-09-14", "2").await;
+    t.trans(&maya, "OvertimeRequest", uid(&r1), "Approve").await.expect("approve");
+    let r1 = t.get("OvertimeRequest", uid(&r1)).await;
+    assert_eq!((r1["status"].clone(), dec(&r1["pay_amount"]), r1["days_credited"].clone()), (json!("Approved"), n("1442.31"), Value::Null));
+    let a1 = paid_by(&r1).await;
+    assert_eq!(a1.len(), 1);
+    assert_eq!(
+        (a1[0]["id"].clone(), a1[0]["salary_component"].clone(), dec(&a1[0]["amount"]), a1[0]["payroll_date"].clone(), a1[0]["docstatus"].clone()),
+        (r1["pay_additional_salary"].clone(), ot["id"].clone(), n("1442.31"), json!("2026-09-14"), json!(1))
+    );
+    assert_eq!(a1[0]["recurring"], json!(false));
+
+    // Two approvals at once pay once.
+    let r2 = ask(&me, &asha, "2026-09-15", "1").await;
+    let (x, y) = tokio::join!(t.trans(&maya, "OvertimeRequest", uid(&r2), "Approve"), t.trans(&maya, "OvertimeRequest", uid(&r2), "Approve"));
+    assert!(x.is_ok() != y.is_ok(), "one approval: {x:?} {y:?}");
+    let r2 = t.get("OvertimeRequest", uid(&r2)).await;
+    assert_eq!((paid_by(&r2).await.len(), dec(&r2["pay_amount"])), (1, n("721.15")));
+
+    // No assignment on the day: nothing is approved.
+    let rr = ask(&him, &ravi, "2026-09-14", "1").await;
+    refused(t.trans(&maya, "OvertimeRequest", uid(&rr), "Approve").await, "no salary structure assignment");
+    assert_eq!(t.get("OvertimeRequest", uid(&rr)).await["status"], json!("Open"));
+
+    // September's slip pays both; once paid, the request cannot be cancelled.
+    p.run("2026-09-01", "2026-09-30", true).await;
+    assert_eq!(amount_of(&p.slip(&asha, "2026-09-01").await, "earnings", "OT"), n("2163.46"));
+    refused(t.trans(&maya, "OvertimeRequest", uid(&r1), "Cancel").await, "already paid");
+    assert_eq!(t.get("OvertimeRequest", uid(&r1)).await["status"], json!("Approved"));
+
+    // Asked after September was paid: paid from the first day not yet paid; cancelled before October's slip, taken back.
+    let r3 = ask(&me, &asha, "2026-09-16", "1").await;
+    t.trans(&maya, "OvertimeRequest", uid(&r3), "Approve").await.expect("approve");
+    let r3 = t.get("OvertimeRequest", uid(&r3)).await;
+    assert_eq!(paid_by(&r3).await[0]["payroll_date"], json!("2026-10-01"));
+    t.trans(&maya, "OvertimeRequest", uid(&r3), "Cancel").await.expect("cancel before it is paid");
+    let r3 = t.get("OvertimeRequest", uid(&r3)).await;
+    assert_eq!((r3["status"].clone(), paid_by(&r3).await[0]["docstatus"].clone()), (json!("Cancelled"), json!(2)));
+    p.run("2026-10-01", "2026-10-31", true).await;
+    assert_eq!(amount_of(&p.slip(&asha, "2026-10-01").await, "earnings", "OT"), Decimal::ZERO, "taken back");
 }
 
 fn loan_row(s: &Doc) -> Option<(Decimal, Decimal, String)> {

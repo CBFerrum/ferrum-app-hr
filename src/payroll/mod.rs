@@ -7,6 +7,7 @@ pub(crate) mod bank_file;
 pub(crate) mod benefits;
 pub(crate) mod formula;
 pub(crate) mod loans;
+pub(crate) mod overtime_pay;
 pub(crate) mod payments;
 pub(crate) mod run;
 pub(crate) mod slip;

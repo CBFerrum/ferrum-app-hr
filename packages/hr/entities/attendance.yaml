@@ -446,17 +446,17 @@
   module: attendance
   title_field: rule_name
   company_scoped: true
-  description: "What overtime counts and what it earns: on a working day the hours worked beyond the shift (after a grace), on a holiday or weekly off the hours between the first and last check-in; each hour earns time off of the leave type it names."
+  description: "What overtime counts and what it earns: on a working day the hours worked beyond the shift (after a grace), on a holiday or weekly off the hours between the first and last check-in; each hour earns time off of the leave type it names, or pay through payroll where Payroll is installed."
   fields:
     - {name: rule_name, type: data, required: true, unique: true, in_list: true}
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: shift_type, type: link, to: ShiftType, in_list: true, description: "Only for this shift; any shift when empty. A rule naming the shift is chosen over one naming none"}
     - {name: day_kind, type: select, options: [Working Day, Holiday or Weekly Off], required: true, default: Working Day, in_list: true}
     - {name: grace_minutes, type: int, min: 0, default: 0, label: Grace (Minutes), description: "Minutes past the shift's length that do not count (working days)"}
-    - {name: compensation, type: select, options: [Time Off], required: true, default: Time Off, description: "Pay through payroll is a later release"}
-    - {name: leave_type, type: link, to: LeaveType, required: true, label: Time Off As, description: "The leave type the hours become"}
+    - {name: compensation, type: select, options: [Time Off, Pay], required: true, default: Time Off, description: "Pay: an additional salary in the first pay period not yet paid (Payroll)"}
+    - {name: leave_type, type: link, to: LeaveType, required_if: "doc.compensation == 'Time Off'", visible_if: "doc.compensation == 'Time Off'", label: Time Off As, description: "The leave type the hours become"}
     - {name: hours_per_day, type: decimal, min: "0.5", default: 8, required: true, label: Hours per Leave Day}
-    - {name: multiplier, type: decimal, min: "1", default: 1, required: true, description: "Leave hours earned per overtime hour"}
+    - {name: multiplier, type: decimal, min: "1", default: 1, required: true, description: "Leave hours, or paid hours, earned per overtime hour"}
     - {name: valid_for_days, type: int, min: 1, default: 90, required: true, label: Valid for (Days), description: "How long a new allocation made by a credit lasts"}
     - {name: max_hours_per_month, type: decimal, min: "0", label: Most Hours a Month, description: "Asked and approved together, per employee and calendar month; no cap when empty"}
     - {name: disabled, type: check, in_filter: true}
