@@ -1493,16 +1493,18 @@ fn the_monthly_cap_is_kept() {
         o.t.k.update(&o.t.admin, "OvertimeRule", uid(&o.rule), obj(json!({"max_hours_per_month": "3"})), None).await.expect("cap");
         use chrono::Datelike;
         // Two weekdays of one month before today.
+        // Only days of yesterday's month (on 2 Dec the search walked back to December of the year before).
         let mut days = Vec::new();
-        let mut d = days_from(&o.t, -1);
-        while days.len() < 2 {
-            if !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) && (days.is_empty() || d.month() == days_from(&o.t, -1).month()) {
+        let first = days_from(&o.t, -1);
+        let mut d = first;
+        while days.len() < 2 && d.month() == first.month() {
+            if !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
                 days.push(d);
             }
             d -= chrono::Duration::days(1);
         }
-        if days[0].month() != days[1].month() {
-            return; // ponytail: the first two days of a month have no two earlier weekdays in it; the check needs them.
+        if days.len() < 2 {
+            return; // ponytail: the first days of a month have no two earlier weekdays in it; the check needs them.
         }
         for on in &days {
             o.worked(*on, "11").await;
