@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.25.2-0e7490?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.25.3-0e7490?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -37,7 +37,7 @@ People (HR and Payroll) is the employee lifecycle for Ferrum: employees and orga
 
 | | |
 |---|---|
-| **Version** | 0.25.2 (packages `hr` 0.13.1, `payroll` 0.8.3, `hr_erp` 0.5.1, `payroll_erp` 0.6.2) |
+| **Version** | 0.25.3 (packages `hr` 0.13.2, `payroll` 0.8.3, `hr_erp` 0.5.1, `payroll_erp` 0.6.2) |
 | **Kind** | Its own interface at `/people/` (your space, approvals, team calendar, rosters, directory and org chart, public careers page) with Ferrum's records screens for everything else |
 | **What it adds** | 93 entities (61 records and 32 small tables), 7 roles, 6 modules (HR, Attendance and Leave, Recruitment, Performance, Expenses, Payroll), 5 approval workflows and 2 package approval policies, 15 reports, 1 print format, 7 document templates, 17 message templates, 6 notification kinds, 8 upkeep jobs, 2 example packs |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`. The connector **HR and ERP** (expenses and payroll posting) needs ERP `>=0.1` and ships with this app |
@@ -273,7 +273,7 @@ Records about an employee carry the employee's sign-in email, so employees see t
 - Every entity has Ferrum's REST and MCP API under each person's permissions, search, an audit trail, exports and live updates.
 - A short assistant note tells Ferrum's assistant what the records mean (states, balances from the ledger, the recruitment path) and suggests "Who is on leave this week?", "How many leave days do I have left?", "Which openings have the most applicants?" and "Who joined this quarter?". Pay, bank, identity and personal details are held back from it unless the workspace allows them.
 - `GET /api/app/hr/work` feeds Ferrum Home's My work with the requests that wait for your decision.
-- Operations other apps can call through the gate (with a declared use): `hr.employee.record_training` records a completed training once per source (Learn's completed courses, once Learn uses it); `hr.company.find_employee` answers an employee's id for a sign-in and nothing else; `hr.appraisal.set_goal` puts a record of another app (Objectives' objective) into a draft appraisal as one goal per reference, updated on each call.
+- Operations other apps can call through the gate (with a declared use): `hr.employee.record_training` records a completed training once per source (Learn's completed courses, once Learn uses it); `hr.company.find_employee` answers an employee's id for a sign-in and nothing else; `hr.company.people` answers the company's active employees as the directory shows them (name, designation, department, branch, manager, work email; the sign-in address only to a caller who reads it on every employee), for Intranet's directory and audiences; `hr.appraisal.set_goal` puts a record of another app (Objectives' objective) into a draft appraisal as one goal per reference, updated on each call.
 
 ## 🧭 How it works
 
@@ -427,6 +427,7 @@ People is compared with Workday HCM, SAP SuccessFactors, BambooHR, Rippling and 
 
 ### ✅ Recently shipped
 
+- [x] **0.25.3** The people directory as an operation for other apps (`hr.company.people`).
 - [x] **0.25.2** Reports group, filter and show only fields their caller reads.
 - [x] **0.25.1** Making an employee from an offer and a run's bank payment file need the right to change the offer or the run.
 - [x] **0.25.0** Every field group closed under the rule that reaches the record; a job opening's salary range is in `pay`.

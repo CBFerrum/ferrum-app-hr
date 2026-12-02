@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.25.3
+
+Package `hr` 0.13.2. No interface change.
+
+**The people directory as an operation (hr-people-op).** `hr.company.people` (an action on Company, hidden, a query)
+answers the company's active employees by name, at most a limit (500 unless given, 5000 at most), filtered by
+department, branch or designation (names, letter case aside) and by part of the name: each with name, designation,
+department, branch, manager and work email, never phone, dates, pay or other records' ids. The sign-in address comes
+only to a caller who reads it on every employee (HR managers and users, administrators, the system). Anyone who reads
+Companies may ask, and any workspace role whose rule names the action; a portal person never. A package's role (the
+Employee role, Intranet's) cannot name it until the platform's catalog sees actions that overlays add.
+
 ## 0.25.2
 
 No package or database change.

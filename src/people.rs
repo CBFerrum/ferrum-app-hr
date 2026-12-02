@@ -260,6 +260,9 @@ struct EmployeeLookup;
 #[async_trait]
 impl DocHook for EmployeeLookup {
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        if name == "people" {
+            return directory(hc, doc, params).await.map(Some);
+        }
         if name != "find_employee" {
             return Ok(None);
         }
@@ -272,6 +275,61 @@ impl DocHook for EmployeeLookup {
         let found = find(hc.kernel, hc.ctx, hc.tx, "Employee", vec![Filter::eq("company", company.to_string()), Filter::eq("user", email)], None, 1).await?;
         Ok(Some(json!({"employee": found.first().and_then(|e| e.get("id")).cloned()})))
     }
+}
+
+/// `hr.company.people`: the company's active employees as the people directory shows them (Intranet's directory and
+/// audiences). Who may ask is the gate's (read on Company, or a rule naming the action); what it answers is the same
+/// directory fields for everyone, and the sign-in address only to a caller who reads it on every employee.
+async fn directory(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value) -> Result<Value> {
+    if hc.ctx.outside {
+        return Err(Error::Forbidden("the people directory is for the workspace's members".into()));
+    }
+    let text = |k: &str| params.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let q = text("q");
+    if q.as_ref().is_some_and(|q| q.chars().count() > 100) {
+        return Err(Error::field("q", "is at most 100 characters"));
+    }
+    let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(500);
+    if !(1..=5000).contains(&limit) {
+        return Err(Error::field("limit", "is from 1 to 5000"));
+    }
+    let addresses = crate::reads_everyones(hc.ctx, "Employee", "user", false);
+    let company = id(doc, "id").ok_or_else(|| Error::internal("company without id"))?;
+    #[allow(clippy::type_complexity)]
+    let found: Vec<(Uuid, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "select e.id, e.employee_name, g.designation_name, d.department_name, b.branch_name, m.employee_name, e.company_email, lower(e.\"user\"::text) \
+         from e_employee e left join e_designation g on g.tenant_id = e.tenant_id and g.id = e.designation \
+         left join e_department d on d.tenant_id = e.tenant_id and d.id = e.department \
+         left join e_branch b on b.tenant_id = e.tenant_id and b.id = e.branch \
+         left join e_employee m on m.tenant_id = e.tenant_id and m.id = e.reports_to \
+         where e.tenant_id = $1 and e.company = $2 and e.status = 'Active' \
+         and ($3::text is null or lower(d.department_name) = lower($3)) and ($4::text is null or lower(b.branch_name) = lower($4)) \
+         and ($5::text is null or lower(g.designation_name) = lower($5)) and ($6::text is null or strpos(lower(e.employee_name), lower($6)) > 0) \
+         order by e.employee_name, e.id limit $7",
+    )
+    .bind(hc.ctx.tenant)
+    .bind(company)
+    .bind(text("department"))
+    .bind(text("branch"))
+    .bind(text("designation"))
+    .bind(q)
+    .bind(limit + 1)
+    .fetch_all(&mut **hc.tx)
+    .await?;
+    let truncated = found.len() as i64 > limit;
+    let people: Vec<Value> = found
+        .into_iter()
+        .take(limit as usize)
+        .map(|(employee, name, designation, department, branch, manager, email, user)| {
+            let mut p = json!({"employee": employee, "name": name, "designation": designation, "department": department, "branch": branch,
+                               "manager": manager, "email": email});
+            if addresses {
+                p["user"] = json!(user);
+            }
+            p
+        })
+        .collect();
+    Ok(json!({"people": people, "truncated": truncated}))
 }
 
 // ───────────────────────────── lifecycle ─────────────────────────────
