@@ -4,6 +4,7 @@
 //! payment pays in `payments`, the file a bank pays a run from in `bank_file`.
 
 pub(crate) mod bank_file;
+pub(crate) mod benefits;
 pub(crate) mod formula;
 pub(crate) mod loans;
 pub(crate) mod payments;
@@ -40,7 +41,9 @@ pub(crate) fn register(h: &mut HookRegistry) {
         .register("SalarySlip", Arc::new(slip::SlipHook))
         .register("PayrollOpening", Arc::new(OpeningHook))
         .register("PayrollEntry", Arc::new(run::RunHook))
-        .register("EmployeeLoan", Arc::new(loans::LoanHook));
+        .register("EmployeeLoan", Arc::new(loans::LoanHook))
+        .register("BenefitPlan", Arc::new(benefits::PlanHook))
+        .register("BenefitEnrolment", Arc::new(benefits::EnrolmentHook));
 }
 
 /// The submitted salary structure assignment in force on `day`: the latest starting on or before it.

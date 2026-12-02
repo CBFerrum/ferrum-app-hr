@@ -1,0 +1,88 @@
+- name: BenefitEligibleType
+  label: Eligible Employment Type
+  kind: child
+  fields:
+    - {name: employment_type, type: link, to: EmploymentType, required: true, in_list: true}
+
+- name: BenefitPlan
+  label: Benefit Plan
+  kind: master
+  module: payroll
+  title_field: plan_name
+  company_scoped: true
+  description: "A benefit employees can enrol in for a coverage period: who may, when, and what the employee and the employer contribute each pay period. Contributions are paid through payroll as repeating additional salaries of the components named here."
+  fields:
+    - {name: plan_name, type: data, required: true, in_list: true}
+    - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
+    - {name: plan_type, type: select, options: [Health, Life, Retirement, Allowance, Other], required: true, in_list: true, in_filter: true}
+    - {name: provider, type: data, description: "Who provides it, for people to read"}
+    - {name: description, type: markdown}
+    - {name: coverage_from, type: date, required: true, in_list: true}
+    - {name: coverage_to, type: date, required: true, in_list: true}
+    - {name: enrolment_opens, type: date, description: "Employees enrol themselves from this day; any day when empty"}
+    - {name: enrolment_closes, type: date, description: "The last day employees enrol themselves; no last day when empty"}
+    - {name: new_joiner_days, type: int, min: "0", default: 30, label: New Joiner Window (Days), description: "Someone who becomes eligible outside the enrolment days may still enrol for this many days"}
+    - {name: eligible_types, type: table, of: BenefitEligibleType, label: Eligible Employment Types, description: "Everyone when empty"}
+    - {name: waiting_period_days, type: int, min: "0", default: 0, description: "Days after joining before someone is eligible"}
+    - {name: employee_contribution, type: currency, min: "0", default: 0, label: Employee Contribution per Pay Period}
+    - {name: deduction_component, type: link, to: SalaryComponent, link_filters: {component_type: Deduction, disabled: false}, required_if: "doc.employee_contribution > 0.0 || doc.dependant_contribution > 0.0", description: "The deduction the employee's share is taken as"}
+    - {name: employer_contribution, type: currency, min: "0", default: 0, label: Employer Contribution per Pay Period}
+    - {name: employer_component, type: link, to: SalaryComponent, link_filters: {component_type: Employer Contribution, disabled: false}, required_if: "doc.employer_contribution > 0.0", description: "The employer contribution the employer's share is recorded as"}
+    - {name: covers_dependants, type: check}
+    - {name: max_dependants, type: int, min: "0", visible_if: "doc.covers_dependants", description: "No limit when empty"}
+    - {name: dependant_contribution, type: currency, min: "0", default: 0, visible_if: "doc.covers_dependants", label: Employee Contribution per Dependant per Pay Period}
+    - {name: disabled, type: check, in_filter: true}
+  unique: [[company, plan_name]]
+  rules:
+    - {name: ordered_coverage, check: "doc.coverage_from == null || doc.coverage_to == null || doc.coverage_to >= doc.coverage_from", message: "Coverage must not end before it starts"}
+    - {name: ordered_window, check: "doc.enrolment_opens == null || doc.enrolment_closes == null || doc.enrolment_closes >= doc.enrolment_opens", message: "Enrolment must not close before it opens"}
+  list: {columns: [plan_name, plan_type, coverage_from, coverage_to], sort: coverage_from desc}
+
+- name: BenefitDependant
+  label: Dependant
+  kind: child
+  fields:
+    - {name: dependant_name, type: data, required: true, in_list: true}
+    - {name: relationship, type: select, options: [Spouse or Partner, Child, Parent, Other], required: true, in_list: true}
+    - {name: date_of_birth, type: date, in_list: true}
+
+- name: BenefitEnrolment
+  label: Benefit Enrolment
+  kind: document
+  internal: true
+  reference: restricted
+  module: payroll
+  submittable: true
+  company_scoped: true
+  title_field: employee_name
+  owner_fields: [employee_user]
+  numbering: {template: "HR-BEN-{YYYY}-{seq:5}", date_field: coverage_from}
+  description: "An employee's enrolment in a benefit plan. Submitting it starts the contributions through payroll; End stops them with the last period already paid."
+  fields:
+    - {name: employee, type: link, to: Employee, required: true, in_filter: true}
+    - {name: employee_name, type: data, fetch_from: employee.employee_name, read_only: true, in_list: true}
+    - {name: employee_user, type: email, fetch_from: employee.user, read_only: true, hidden: true, label: Employee's User}
+    - {name: company, type: link, to: Company, required: true, read_only: true, in_filter: true}
+    - {name: plan, type: link, to: BenefitPlan, required: true, link_filters: {disabled: false}, in_list: true, in_filter: true}
+    - {name: coverage_from, type: date, in_list: true, description: "The plan's first day, or today when the plan has started"}
+    - {name: coverage_to, type: date, read_only: true, in_list: true}
+    - {name: dependants, type: table, of: BenefitDependant}
+    - {name: employee_contribution, type: currency, read_only: true, in_list: true, label: Your Contribution per Pay Period}
+    - {name: employer_contribution, type: currency, read_only: true, label: Employer Contribution per Pay Period}
+    - {name: status, type: select, options: [Draft, Active, Ended, Cancelled], default: Draft, read_only: true, no_copy: true, in_list: true, in_filter: true}
+    - {name: deduction, type: link, to: AdditionalSalary, read_only: true, no_copy: true, label: Deduction}
+    - {name: employer_share, type: link, to: AdditionalSalary, read_only: true, no_copy: true, label: Employer Contribution Record}
+    - {name: ended_on, type: date, read_only: true, no_copy: true}
+  actions:
+    - name: end
+      label: End
+      docstatus: [1]
+      permission: cancel
+      condition: "doc.status == 'Active'"
+      confirm: "End this enrolment? Its contributions stop with the last pay period already paid."
+      contract:
+        effect: transactional_action
+        returns: {type: object, properties: {status: {type: string}, ended_on: {type: string, format: date}}}
+        completion: "The enrolment is Ended and its contributions stop: one never paid is cancelled, one already paid ends with the last period paid"
+  indexes: [[employee, plan]]
+  list: {columns: [number, employee_name, plan, coverage_from, employee_contribution, status], sort: created_at desc}

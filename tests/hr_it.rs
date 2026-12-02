@@ -111,7 +111,7 @@ fn payroll_run() {
 }
 
 /// Every action of the four packages, as the capability id the gate lists it under.
-const CONTRACT_IDS: [&str; 55] = [
+const CONTRACT_IDS: [&str; 56] = [
     "hr.shift_roster.fill",
     "hr.shift_roster.publish",
     "hr.shift_swap_request.accept",
@@ -167,6 +167,7 @@ const CONTRACT_IDS: [&str; 55] = [
     "payroll_erp.payroll_entry.record_payment_elsewhere",
     "payroll_erp.payroll_entry.undo_payment_elsewhere",
     "payroll_erp.payroll_entry.bank_file",
+    "payroll.benefit_enrolment.end",
 ];
 
 /// Actions that only read, offered to other apps.
@@ -1812,6 +1813,11 @@ fn carried_salary_paid_once_when_recorded_paid_elsewhere_meanwhile() {
 #[test]
 fn salary_arrears() {
     run(arrears_scenario());
+}
+
+#[test]
+fn benefits() {
+    run(benefits_scenario());
 }
 
 #[test]
@@ -5109,6 +5115,191 @@ async fn repeats_scenario() {
         total += amount_of(&t.get("SalarySlip", uid(&s)).await, "earnings", "SHA");
     }
     assert_eq!(total, n("6000"));
+}
+
+/// hr-8: benefit plans and enrolments. The numbers are the packet's tests (packets/hr-8/BRIEF.md §12).
+async fn benefits_scenario() {
+    let p = P::new("hrben").await;
+    let t = &p.t;
+    let me = t.user("asha@hrben.test", &["Employee"]).await;
+    let him = t.user("ravi@hrben.test", &["Employee"]).await;
+    let nia_u = t.user("nia@hrben.test", &["Employee"]).await;
+    let (asha, ravi) = (p.hire("Asha", "100000").await, p.hire("Ravi", "100000").await);
+    for (e, u) in [(&asha, "asha@hrben.test"), (&ravi, "ravi@hrben.test")] {
+        t.k.update(&t.admin, "Employee", uid(e), obj(json!({"user": u})), None).await.expect("sign-in");
+    }
+    let owed = t.ins(&t.admin, "Account", json!({"account_name": "Health Plan Payable", "company": t.c(), "root_type": "Liability"})).await;
+    let comp = |name: &str, abbr: &str, kind: &str| json!({"component_name": name, "abbr": abbr, "component_type": kind, "depends_on_payment_days": false, "accounts": [{"company": t.c(), "account": owed["id"]}]});
+    let ded = t.ins(&p.pm, "SalaryComponent", comp("Health plan", "HP", "Deduction")).await;
+    let er = t.ins(&p.pm, "SalaryComponent", comp("Health plan (employer)", "HPE", "Employer Contribution")).await;
+    let plan = |name: &str, extra: Value| {
+        let mut v = obj(json!({"plan_name": name, "company": t.c(), "plan_type": "Health", "coverage_from": "2026-09-01", "coverage_to": "2027-08-31",
+                               "employee_contribution": "500", "deduction_component": ded["id"], "employer_contribution": "1500", "employer_component": er["id"],
+                               "covers_dependants": true, "max_dependants": 3, "dependant_contribution": "200"}));
+        v.extend(obj(extra));
+        Value::Object(v)
+    };
+    refused(t.try_ins(&p.hr, "BenefitPlan", plan("Wrong", json!({"deduction_component": er["id"]}))).await, "must be a component of type Deduction");
+    let health = t.ins(&p.hr, "BenefitPlan", plan("Health", json!({}))).await;
+    let kid = |name: &str| json!({"dependant_name": name, "relationship": "Child"});
+    let mine = |e: &Doc, number: &Value| {
+        let (t, e, number) = (t, e["id"].clone(), number.clone());
+        async move {
+            let mut out = Vec::new();
+            for a in t.list(&t.admin, "AdditionalSalary", json!({"employee": e})).await {
+                let a = t.get("AdditionalSalary", uid(&a)).await;
+                if a["ref_docname"] == number {
+                    out.push(a);
+                }
+            }
+            out
+        }
+    };
+
+    // 14. Dependants only where the plan covers them, and at most its number.
+    let life = t
+        .ins(
+            &p.hr,
+            "BenefitPlan",
+            plan(
+                "Life",
+                json!({"plan_type": "Life", "covers_dependants": false, "employee_contribution": "100", "employer_contribution": "0",
+                                                               "employer_component": null, "dependant_contribution": "0", "max_dependants": null}),
+            ),
+        )
+        .await;
+    refused(
+        t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": life["id"], "dependants": [kid("Mira")]})).await,
+        "does not cover dependants",
+    );
+    let four = json!([kid("A"), kid("B"), kid("C"), kid("D")]);
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"], "dependants": four})).await, "at most 3");
+
+    // 1. Asha enrols with two dependants: 500 + 2 × 200 from her, 1,500 from the employer, each one repeating additional salary.
+    let en = t
+        .ins(
+            &p.hr,
+            "BenefitEnrolment",
+            json!({"employee": asha["id"], "plan": health["id"], "coverage_from": "2026-09-01", "dependants": [kid("Mira"), {"dependant_name": "Raj", "relationship": "Spouse or Partner"}]}),
+        )
+        .await;
+    assert_eq!((dec(&en["employee_contribution"]), dec(&en["employer_contribution"]), en["status"].clone()), (n("900"), n("1500"), json!("Draft")));
+    // 5. One draft or active enrolment per plan.
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await, "already has a draft for this plan");
+    t.submit(&p.hr, "BenefitEnrolment", uid(&en)).await;
+    let en = t.get("BenefitEnrolment", uid(&en)).await;
+    assert_eq!(en["status"], json!("Active"));
+    let made = mine(&asha, &en["number"]).await;
+    assert_eq!(made.len(), 2, "exactly two additional salaries for her enrolment");
+    for (link, comp, amount) in [("deduction", &ded, "900"), ("employer_share", &er, "1500")] {
+        let a = made.iter().find(|a| a["id"] == en[link]).unwrap_or_else(|| panic!("{link} linked"));
+        assert_eq!(
+            (a["salary_component"].clone(), dec(&a["amount"]), a["recurring"].clone(), a["to_date"].clone(), a["docstatus"].clone()),
+            (comp["id"].clone(), n(amount), json!(true), json!("2027-08-31"), json!(1)),
+            "{link}"
+        );
+    }
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await, "is already enrolled in this plan");
+    // 12. The plan's terms are fixed under a live enrolment; its description is not.
+    refused(t.k.update(&p.hr, "BenefitPlan", uid(&health), obj(json!({"employee_contribution": "600"})), None).await, "make a new plan for new terms");
+    t.k.update(&p.hr, "BenefitPlan", uid(&health), obj(json!({"description": "Family cover"})), None).await.expect("words may change");
+
+    // 2. September's slip carries both: the deduction lowers net pay by 900, the employer's share does not touch it.
+    p.run("2026-09-01", "2026-09-30", true).await;
+    let (a_sep, r_sep) = (p.slip(&asha, "2026-09-01").await, p.slip(&ravi, "2026-09-01").await);
+    assert_eq!((amount_of(&a_sep, "deductions", "HP"), amount_of(&a_sep, "employer_contributions", "HPE")), (n("900"), n("1500")));
+    assert_eq!(dec(&r_sep["net_pay"]) - dec(&a_sep["net_pay"]), n("900"), "same pay otherwise");
+
+    // 11. Paid once, it can only be ended.
+    refused(t.k.cancel(&p.hr, "BenefitEnrolment", uid(&en), None).await, "end the enrolment instead");
+
+    // 3. Ravi enrolled from 15 September after September was paid: from the first day not yet paid.
+    let r_en = t.ins_submit(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": health["id"], "coverage_from": "2026-09-15"})).await;
+    let r_en = t.get("BenefitEnrolment", uid(&r_en)).await;
+    let r_made = mine(&ravi, &r_en["number"]).await;
+    assert_eq!(r_made.len(), 2);
+    assert!(r_made.iter().all(|a| a["payroll_date"] == json!("2026-10-01")), "{r_made:?}");
+
+    // 9. Neither of them may end or cancel; 10. ended before any slip took it, both records are cancelled.
+    forbidden(t.k.run_action(&him, "BenefitEnrolment", uid(&r_en), "end", json!({})).await);
+    forbidden(t.k.cancel(&him, "BenefitEnrolment", uid(&r_en), None).await);
+    let ended = t.act(&p.pm, "BenefitEnrolment", uid(&r_en), "end", json!({})).await;
+    assert_eq!(ended["status"], json!("Ended"));
+    assert!(mine(&ravi, &r_en["number"]).await.iter().all(|a| a["docstatus"] == json!(2)), "never paid: cancelled");
+    assert!(t.k.run_action(&p.pm, "BenefitEnrolment", uid(&r_en), "end", json!({})).await.is_err(), "ended once");
+
+    // 10. Asha's, paid for September, ends with September; October's slip has none of it.
+    t.act(&p.pm, "BenefitEnrolment", uid(&en), "end", json!({})).await;
+    for a in mine(&asha, &en["number"]).await {
+        assert_eq!((a["docstatus"].clone(), a["to_date"].clone()), (json!(1), json!("2026-09-30")), "ends with the last period paid");
+    }
+    p.run("2026-10-01", "2026-10-31", true).await;
+    let a_oct = p.slip(&asha, "2026-10-01").await;
+    assert_eq!((amount_of(&a_oct, "deductions", "HP"), amount_of(&a_oct, "employer_contributions", "HPE")), (Decimal::ZERO, Decimal::ZERO));
+    // 5. Ended, she may enrol in the same plan again.
+    let again = t.ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await;
+    t.k.delete(&p.hr, "BenefitEnrolment", uid(&again), None).await.expect("a draft goes");
+
+    // 11. Submitted and cancelled before any slip took it: both records cancelled.
+    let r2 = t.ins_submit(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": health["id"]})).await;
+    let r2 = t.get("BenefitEnrolment", uid(&r2)).await;
+    assert_eq!(mine(&ravi, &r2["number"]).await.len(), 2);
+    t.k.cancel(&p.hr, "BenefitEnrolment", uid(&r2), None).await.expect("cancelled before any slip");
+    assert_eq!(t.get("BenefitEnrolment", uid(&r2)).await["status"], json!("Cancelled"));
+    assert!(mine(&ravi, &r2["number"]).await.iter().all(|a| a["docstatus"] == json!(2)));
+
+    // 4. Two submits of one draft at once make one deduction.
+    let draft = t.ins(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": life["id"]})).await;
+    let (x, y) = tokio::join!(t.k.submit(&p.hr, "BenefitEnrolment", uid(&draft), None), t.k.submit(&p.hr, "BenefitEnrolment", uid(&draft), None));
+    assert!(x.is_ok() != y.is_ok(), "one submit: {x:?} {y:?}");
+    let draft = t.get("BenefitEnrolment", uid(&draft)).await;
+    assert_eq!(mine(&ravi, &draft["number"]).await.len(), 1, "the deduction once; the employer gives nothing here");
+
+    // 6 to 8. Enrolling oneself: only in the window or as a new joiner, only when eligible, only oneself.
+    let window = |name: &str, opens: i64, closes: i64, extra: Value| {
+        let mut v = obj(json!({"coverage_from": days_from(t, -30).to_string(), "coverage_to": days_from(t, 300).to_string(),
+                               "enrolment_opens": days_from(t, opens).to_string(), "enrolment_closes": days_from(t, closes).to_string(), "new_joiner_days": 30}));
+        v.extend(obj(extra));
+        plan(name, Value::Object(v))
+    };
+    let later = t.ins(&p.hr, "BenefitPlan", window("Later", 5, 10, json!({}))).await;
+    let past = t.ins(&p.hr, "BenefitPlan", window("Past", -10, -1, json!({}))).await;
+    let open = t.ins(&p.hr, "BenefitPlan", window("Open", -1, 5, json!({}))).await;
+    let contract = t.one("EmploymentType", json!({"employment_type_name": "Contract"})).await;
+    let contractors = t.ins(&p.hr, "BenefitPlan", window("Contractors", -1, 5, json!({"eligible_types": [{"employment_type": contract["id"]}]}))).await;
+    let waits = t.ins(&p.hr, "BenefitPlan", window("Waits", -1, 5, json!({"waiting_period_days": 30}))).await;
+    let draft_for = |who: &Ctx, e: &Doc, plan: &Doc| {
+        let v = json!({"employee": e["id"], "plan": plan["id"]});
+        let (t, who) = (t, who.clone());
+        async move { t.ins(&who, "BenefitEnrolment", v).await }
+    };
+    refused(
+        t.try_ins(&me, "BenefitEnrolment", json!({"employee": asha["id"], "plan": open["id"], "coverage_from": days_from(t, -1).to_string()})).await,
+        "cannot be before today",
+    );
+    for (pl, why) in [(&later, "closed"), (&past, "closed"), (&contractors, "not for your employment type")] {
+        let d = draft_for(&me, &asha, pl).await;
+        assert_eq!(d["coverage_from"], json!(t.admin.today().to_string()), "from today");
+        refused(t.k.submit(&me, "BenefitEnrolment", uid(&d), None).await, why);
+        if pl["id"] == later["id"] {
+            t.submit(&p.hr, "BenefitEnrolment", uid(&d)).await;
+        }
+    }
+    let ok = draft_for(&me, &asha, &open).await;
+    t.submit(&me, "BenefitEnrolment", uid(&ok)).await;
+    let nia = t.employee("Nia", json!({"user": "nia@hrben.test", "date_of_joining": days_from(t, -5).to_string()})).await;
+    let d = draft_for(&nia_u, &nia, &past).await;
+    t.submit(&nia_u, "BenefitEnrolment", uid(&d)).await;
+    let d = draft_for(&nia_u, &nia, &waits).await;
+    refused(t.k.submit(&nia_u, "BenefitEnrolment", uid(&d), None).await, &format!("you can enrol from {}", days_from(t, 25)));
+    forbidden(t.try_ins(&me, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": open["id"]})).await);
+    assert!(t.k.get(&him, "BenefitEnrolment", uid(&ok), false).await.is_err(), "Ravi does not read Asha's");
+    assert_eq!(t.list(&him, "BenefitEnrolment", json!({})).await.len(), 3, "his own three");
+
+    // 13. Erased with her, her dependants go and the amounts stay.
+    t.k.erase_personal_data(&t.admin, "asha@hrben.test", "erasure request").await.expect("erased");
+    let gone = t.get("BenefitEnrolment", uid(&en)).await;
+    assert_eq!((gone["dependants"].clone(), dec(&gone["employee_contribution"])), (json!([]), n("900")));
 }
 
 fn loan_row(s: &Doc) -> Option<(Decimal, Decimal, String)> {

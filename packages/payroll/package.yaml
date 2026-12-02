@@ -18,7 +18,7 @@ modules:
     # The full and final statement comes with the connector to ERP (hr_erp); without it the item drops out.
     items: [PayrollEntry, SalarySlip, FullAndFinalStatement, EmployeeLoan, SalaryStructure, SalaryStructureAssignment, SalaryComponent, AdditionalSalary, PayrollPeriod,
             PayrollOpening, IncomeTaxSlab, PayrollLookupTable, EmployeeTaxExemptionDeclaration, EmployeeTaxExemptionCategory, report:salary_register, report:payroll_summary,
-            report:bank_remittance, report:income_tax_deductions]
+            report:bank_remittance, report:income_tax_deductions, BenefitPlan, BenefitEnrolment]
 
 roles:
   - name: Payroll Manager
@@ -37,6 +37,8 @@ roles:
       - {entity: PayrollEntry, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
       - {entity: SalarySlip, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
       - {entity: PayrollOpening, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true, import: true}
+      - {entity: BenefitPlan, read: true, write: true, create: true, delete: true, export: true}
+      - {entity: BenefitEnrolment, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
       # Payroll files (bank, contributions, net pay) carry employees' numbers, names and accounts out of the workspace:
       # a file of data is an export, so the role that makes them exports employees as well as reading them.
       - {entity: Employee, read: true, export: true, read_groups: [bank, identity, personal]}
@@ -62,6 +64,8 @@ roles:
       - {entity: PayrollEntry, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
       - {entity: SalarySlip, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
       - {entity: PayrollOpening, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true, import: true}
+      - {entity: BenefitPlan, read: true, write: true, create: true, delete: true, export: true}
+      - {entity: BenefitEnrolment, read: true, write: true, create: true, delete: true, submit: true, cancel: true, export: true}
   - name: Employee
     permissions:
       - {entity: SalarySlip, read: true, if_owner: true}
@@ -70,6 +74,9 @@ roles:
       - {entity: EmployeeTaxExemptionDeclaration, read: true, write: true, create: true, delete: true, if_owner: true}
       - {entity: PayrollPeriod, read: true}
       - {entity: EmployeeTaxExemptionCategory, read: true}
+      # Their own enrolments, inside the plan's window when eligible (src/payroll/benefits.rs); never ended or cancelled by them.
+      - {entity: BenefitPlan, read: true}
+      - {entity: BenefitEnrolment, read: true, write: true, create: true, delete: true, submit: true, if_owner: true}
 
 seed:
   - entity: SalaryComponent
@@ -87,6 +94,9 @@ personal_data:
   - {entity: EmployeeTaxExemptionDeclaration, match: employee_user, retain: "Payroll and tax records"}
   - {entity: LeaveEncashment, match: employee_user, retain: "Payroll and tax records"}
   - {entity: PayrollOpening, match: employee_user, retain: "Payroll and tax records"}
+  # Dependants are other people's data, needed only for the plan: erased with the employee; the plan, dates and amounts stay
+  # as the additional salaries and slips they led to do.
+  - {entity: BenefitEnrolment, match: employee_user, erase: [dependants]}
 
 messages:
   - key: payroll.payslip_mail
