@@ -253,5 +253,7 @@
   "what you invest or spend that lowers the tax on your pay": "ما تستثمره أو تنفقه فيخفّض الضريبة على راتبك",
   "Serving notice until {date}": "في فترة الإشعار حتى {date}",
   "today": "اليوم",
-  "yesterday": "أمس"
+  "yesterday": "أمس",
+  "Kept on this device: it is sent when you are back online": "حُفظ على هذا الجهاز: يُرسَل عند عودة الاتصال",
+  "{n} waiting to be sent": "{n} بانتظار الإرسال"
 }
