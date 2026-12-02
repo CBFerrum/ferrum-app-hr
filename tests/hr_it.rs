@@ -170,7 +170,7 @@ const CONTRACT_IDS: [&str; 55] = [
 ];
 
 /// Actions that only read, offered to other apps.
-const LOOKUP_IDS: [&str; 1] = ["hr.company.find_employee"];
+const LOOKUP_IDS: [&str; 2] = ["hr.company.find_employee", "hr.company.people"];
 
 #[test]
 fn every_action_says_what_done_means() {
@@ -1621,6 +1621,74 @@ fn an_employee_is_found_by_sign_in_and_nothing_more() {
         assert_eq!(t.k.invoke(&hr, find("nobody@hrrt9.test")).await.expect("asked").result, json!({"employee": null}));
         assert_eq!(t.k.invoke(&me, find("asha@hrrt9.test")).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
         let c = t.k.catalog(&t.admin).into_iter().find(|c| c.id == "hr.company.find_employee").expect("offered");
+        assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("query"));
+    });
+}
+
+#[test]
+fn the_people_directory_operation_shows_members_the_directory_and_addresses_only_to_hr() {
+    run(async {
+        let t = T::new("hrpeople").await;
+        let hr = t.user("hr@hrpeople.test", &["HR User"]).await;
+        let me = t.user("asha@hrpeople.test", &["Employee"]).await;
+        let nobody = t.user("nobody@hrpeople.test", &[]).await;
+        let eng = t.ins(&t.admin.clone(), "Department", json!({"department_name": "Engineering", "company": t.c()})).await;
+        let ops = t.ins(&t.admin.clone(), "Department", json!({"department_name": "Operations", "company": t.c()})).await;
+        let dev = t.ins(&t.admin.clone(), "Designation", json!({"designation_name": "Developer"})).await;
+        let pune = t.ins(&t.admin.clone(), "Branch", json!({"branch_name": "Pune"})).await;
+        let boss = t.employee("Bina", json!({"department": ops["id"], "company_email": "bina@work.test", "cell_number": "+919800000001"})).await;
+        let asha = t
+            .employee(
+                "Asha",
+                json!({"user": "asha@hrpeople.test", "department": eng["id"], "designation": dev["id"], "branch": pune["id"], "reports_to": boss["id"],
+                       "company_email": "asha@work.test", "cell_number": "+919800000002", "bank_account_no": "123456789012"}),
+            )
+            .await;
+        let gone = t.employee("Gita", json!({"department": eng["id"]})).await;
+        t.k.update(&t.admin, "Employee", uid(&gone), obj(json!({"status": "Inactive"})), None).await.expect("inactive");
+        let ask = |params: Value| ferrum_kernel::capability::Invocation::new("hr.company.people", json!({"id": t.c(), "params": params}));
+
+        // A member with only the Employee role gets the directory's fields, sorted by name, and no sign-in address.
+        let seen = t.k.invoke(&me, ask(json!({}))).await.expect("a member reads the directory").result;
+        assert_eq!(seen["truncated"], json!(false));
+        let names: Vec<&str> = seen["people"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["Asha Test", "Bina Test"], "active only, by name: {seen}");
+        assert_eq!(
+            seen["people"][0],
+            json!({"employee": asha["id"], "name": "Asha Test", "designation": "Developer", "department": "Engineering", "branch": "Pune",
+                   "manager": "Bina Test", "email": "asha@work.test"}),
+            "the directory's fields, never phone, dates, pay, ids of other records or the sign-in"
+        );
+
+        // Someone who reads every employee's sign-in gets it too.
+        let full = t.k.invoke(&hr, ask(json!({"department": "ENGINEERING"}))).await.expect("HR reads it").result;
+        assert_eq!(full["people"].as_array().unwrap().len(), 1, "a filter narrows, letter case aside: {full}");
+        assert_eq!(full["people"][0]["user"], json!("asha@hrpeople.test"));
+        for (params, n) in
+            [(json!({"q": "bin"}), 1), (json!({"designation": "developer", "branch": "pune"}), 1), (json!({"branch": "Mumbai"}), 0), (json!({"limit": 1}), 1)]
+        {
+            let got = t.k.invoke(&hr, ask(params.clone())).await.expect("filtered").result;
+            assert_eq!(got["people"].as_array().unwrap().len(), n, "{params}: {got}");
+        }
+        assert_eq!(t.k.invoke(&hr, ask(json!({"limit": 1}))).await.unwrap().result["truncated"], json!(true));
+        for bad in [json!({"limit": 5001}), json!({"limit": 0}), json!({"q": "x".repeat(101)})] {
+            assert_eq!(t.k.invoke(&hr, ask(bad.clone())).await.map_err(|e| e.code()).unwrap_err(), "validation_failed", "{bad}");
+        }
+
+        // A member of the workspace with no grant, and a portal person, are refused.
+        assert_eq!(t.k.invoke(&nobody, ask(json!({}))).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
+        let id = t.k.create_user(&t.admin, "cy@cust.test", "Cy", None, &[], false).await.expect("user");
+        t.k.set_user_kind(&t.admin, id, "portal").await.expect("portal");
+        let cy = t.k.load_ctx(t.tenant, id, None, "it".into()).await.expect("ctx");
+        assert_eq!(t.k.invoke(&cy, ask(json!({}))).await.map_err(|e| e.code()).unwrap_err(), "forbidden");
+
+        // A workspace role naming the action is enough: no read on Company or on any employee (Intranet's members).
+        own_role(&t, "Reader Of News", json!([{"entity": "Company", "actions": ["people"]}])).await;
+        let reader = t.user("reader@hrpeople.test", &["Reader Of News"]).await;
+        let got = t.k.invoke(&reader, ask(json!({}))).await.expect("a role naming the action").result;
+        assert_eq!(got["people"].as_array().unwrap().len(), 2);
+        assert!(got["people"][0].get("user").is_none(), "{got}");
+        let c = t.k.catalog(&t.admin).into_iter().find(|c| c.id == "hr.company.people").expect("offered");
         assert_eq!(serde_json::to_value(c.effect).unwrap(), json!("query"));
     });
 }

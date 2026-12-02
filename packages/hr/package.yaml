@@ -26,6 +26,42 @@ overlays:
             effect: query
             returns: {type: object, properties: {employee: {type: [string, "null"], format: uuid}}}
             completion: "The id of this company's employee who signs in with this email, or null when there is none; no other field of the employee"
+      # The people directory for other apps (Intranet's directory and audiences; src/people.rs, `directory`). Who may ask:
+      # read on Company, or a rule naming the action (the Employee role here; Intranet's roles in its connector package).
+      # The sign-in address only to a caller who reads it on every employee.
+      - op: add_action
+        action:
+          name: people
+          label: People Directory
+          permission: read
+          read_only: true
+          hidden: true
+          params:
+            - {name: department, label: Department, description: "A department's name, letter case aside; every department when empty"}
+            - {name: branch, label: Branch, description: "A branch's name, letter case aside; every branch when empty"}
+            - {name: designation, label: Designation, description: "A designation's name, letter case aside; every designation when empty"}
+            - {name: q, label: Name Contains, description: "Part of the name, at most 100 characters"}
+            - {name: limit, label: Most People, type: int, description: "1 to 5000; 500 when empty"}
+          contract:
+            effect: query
+            returns:
+              type: object
+              properties:
+                people:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      employee: {type: string, format: uuid}
+                      name: {type: [string, "null"]}
+                      designation: {type: [string, "null"]}
+                      department: {type: [string, "null"]}
+                      branch: {type: [string, "null"]}
+                      manager: {type: [string, "null"]}
+                      email: {type: [string, "null"]}
+                      user: {type: [string, "null"]}
+                truncated: {type: boolean}
+            completion: "This company's active employees matching the filters, by name, at most the limit, with whether more matched; no phone, dates, pay or other records' ids"
 
 modules:
   - name: hr
@@ -291,6 +327,8 @@ roles:
       - {entity: Branch, read: true}
       - {entity: AppraisalCycle, read: true}
       - {entity: JobOpening, read: true}
+      # The people directory, as the directory page shows it to every employee (src/people.rs, `directory`).
+      - {entity: Company, actions: [people]}
   - name: Leave Approver
     description: Approves or rejects the leave applications and attendance requests routed to them.
     permissions:
