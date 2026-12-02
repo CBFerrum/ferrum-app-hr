@@ -1968,7 +1968,7 @@ fn list_parameters_reach_their_handlers_as_declared() {
         let list = t.ins(&t.admin.clone(), "HolidayList", json!({"holiday_list_name": "Lists", "from_date": "2026-01-01", "to_date": "2026-01-31"})).await;
         let after = t.act(&t.admin.clone(), "HolidayList", uid(&list), "add_weekly_offs", json!({"weekdays": ["Sunday"]})).await;
         assert_eq!(after["total_holidays"], json!(4), "the four Sundays of January 2026");
-        for bad in [json!({"weekdays": ["Funday"]}), json!({"weekdays": "Sunday"}), json!({"weekdays": ["Sunday"; 8]})] {
+        for bad in [json!({"weekdays": ["Funday"]}), json!({"weekdays": "Sunday"}), json!({"weekdays": vec!["Sunday"; 8]})] {
             let got = t.k.run_action(&t.admin, "HolidayList", uid(&list), "add_weekly_offs", bad.clone()).await;
             refused(got, "weekdays");
         }
