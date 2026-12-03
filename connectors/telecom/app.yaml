@@ -1,0 +1,16 @@
+# HR's connector with Telecom: a new hire's mobile number looked up, proven with a one-time code and marked verified.
+# Offered where both apps are installed; ships with HR.
+id: hr-telecom
+name: HR and Telecom
+version: 0.1.0
+publisher: cbferrum
+summary: Check that a new hire's mobile number is a mobile and prove it with a one-time code
+categories: [hr]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-hr
+support: https://github.com/CBFerrum/ferrum-app-hr/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {hr: ">=0.27", telecom: ">=0.9.3"}
+packages: [hr_telecom]
+uninstall: ask

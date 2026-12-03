@@ -1,0 +1,51 @@
+package: hr_telecom
+version: 0.1.0
+label: HR and Telecom
+description: A new hire's mobile number is looked up, then proven with a one-time code, and the employee is marked verified.
+depends: [hr, telecom]
+field_prefix: hrt_
+# What HR asks of Telecom (src/mobile.rs): a lookup, a verification, one attempt at its code, and reading it back.
+uses:
+  - {capability: telecom.telecom_lookup.create, version: "^0.9"}
+  - {capability: telecom.telecom_verification.create, version: "^0.9"}
+  - {capability: telecom.telecom_verification.check, version: "^0.9"}
+  - {capability: telecom.telecom_verification.read, version: "^0.9"}
+
+# Both actions are the employee's own (HR's self-service rule on Employee) and HR Managers' and HR Users'; nobody else.
+overlays:
+  - entity: Employee
+    ops:
+      - {op: add_field, column: true, after: cell_number, field: {name: hrt_mobile_state, type: select, options: [Checking, Not a Mobile, Code Sent, Verified, Failed], label: Mobile Check, read_only: true, no_copy: true, in_filter: true}}
+      - {op: add_field, column: true, after: hrt_mobile_state, field: {name: hrt_mobile_verified_at, type: datetime, label: Mobile Verified At, read_only: true, no_copy: true}}
+      - {op: add_field, after: hrt_mobile_verified_at, field: {name: hrt_mobile_checked, type: phone, read_only: true, hidden: true, no_copy: true, description: "The number the check is about, as it was typed"}}
+      - {op: add_field, after: hrt_mobile_checked, field: {name: hrt_lookup, type: data, read_only: true, hidden: true, no_copy: true}}
+      - {op: add_field, after: hrt_lookup, field: {name: hrt_verification, type: data, read_only: true, hidden: true, no_copy: true}}
+      - op: add_action
+        action:
+          name: verify_mobile
+          label: Verify Mobile
+          permission: write
+          condition: "doc.cell_number != null && doc.hrt_mobile_state != 'Checking' && doc.hrt_mobile_state != 'Verified'"
+          params: []
+          contract:
+            effect: external_effect
+            completion: "The number is being looked up; when it is a mobile a one-time code is sent to it (after the commit), and the employee says Code Sent; a landline or an invalid number gets no code"
+            returns: {type: object, properties: {state: {type: string}}}
+            agent: {money: false, destructive: false, decides: false}
+      - op: add_action
+        action:
+          name: confirm_mobile
+          label: Enter the Code
+          permission: write
+          condition: "doc.hrt_mobile_state == 'Code Sent'"
+          params:
+            - {name: code, type: data, label: Code, required: true, secret: true}
+          contract:
+            effect: transactional_action
+            completion: "One attempt at the code is made with Telecom; when it is right the employee is marked Verified within the minute, once"
+            returns: {type: object, properties: {approved: {type: boolean}, state: {type: string}}}
+            agent: {money: false, destructive: false, decides: false}
+
+# The number checked is the employee's own: an erasure blanks it with their mobile.
+personal_data:
+  - {entity: Employee, match: personal_email, phone: hrt_mobile_checked, erase: [hrt_mobile_checked]}

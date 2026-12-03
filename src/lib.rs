@@ -19,6 +19,7 @@ mod gate;
 mod keys;
 mod leave;
 mod ledger;
+mod mobile;
 mod overtime;
 mod payroll;
 mod people;
@@ -58,6 +59,9 @@ pub fn register(h: &mut HookRegistry) {
     h.add_event_sink(Arc::new(attendance::EdgePunches));
     h.scoped(&[sign::PACKAGE.to_string()], |h| {
         h.add_event_sink(Arc::new(sign::SignEvents));
+    });
+    h.scoped(&[mobile::PACKAGE.to_string()], |h| {
+        h.add_event_sink(Arc::new(mobile::MobileEvents));
     });
     overtime::register(h);
     h.register("EmployeeDocument", Arc::new(documents::DocumentHook));
@@ -239,6 +243,10 @@ pub const SIGN_CONNECTOR_MANIFEST: &str = include_str!("../connectors/sign/app.y
 /// The manifest of the connector app with Forms (`connectors/forms/app.yaml`): its package is `hr_forms`. It ships with HR.
 pub const FORMS_CONNECTOR_MANIFEST: &str = include_str!("../connectors/forms/app.yaml");
 
+/// The manifest of the connector app with Telecom (`connectors/telecom/app.yaml`): its package is `hr_telecom`. It ships
+/// with HR.
+pub const TELECOM_CONNECTOR_MANIFEST: &str = include_str!("../connectors/telecom/app.yaml");
+
 /// This app's metadata packages, embedded at build time.
 pub fn packages() -> std::result::Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     ferrum_meta::catalog::load_embedded(EMBEDDED)
@@ -258,6 +266,7 @@ mod interface_tests {
         ferrum_apps::AppManifest::parse(CONNECTOR_MANIFEST).expect("connectors/erp/app.yaml");
         ferrum_apps::AppManifest::parse(SIGN_CONNECTOR_MANIFEST).expect("connectors/sign/app.yaml");
         ferrum_apps::AppManifest::parse(FORMS_CONNECTOR_MANIFEST).expect("connectors/forms/app.yaml");
+        ferrum_apps::AppManifest::parse(TELECOM_CONNECTOR_MANIFEST).expect("connectors/telecom/app.yaml");
     }
 
     #[test]

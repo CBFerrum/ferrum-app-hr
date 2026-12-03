@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.26.0-0e7490?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.27.0-0e7490?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -37,7 +37,7 @@ People (HR and Payroll) is the employee lifecycle for Ferrum: employees and orga
 
 | | |
 |---|---|
-| **Version** | 0.26.0 (packages `hr` 0.14.0, `payroll` 0.9.0, `hr_erp` 0.5.1, `payroll_erp` 0.6.2) |
+| **Version** | 0.27.0 (packages `hr` 0.14.2, `payroll` 0.9.0, `hr_erp` 0.5.2, `payroll_erp` 0.6.3; connectors' `hr_sign`, `hr_forms`, `hr_telecom` 0.1.0) |
 | **Kind** | Its own interface at `/people/` (your space, approvals, team calendar, rosters, directory and org chart, public careers page) with Ferrum's records screens for everything else |
 | **What it adds** | 97 entities (63 records and 34 small tables), 7 roles, 6 modules (HR, Attendance and Leave, Recruitment, Performance, Expenses, Payroll), 5 approval workflows and 2 package approval policies, 15 reports, 1 print format, 7 document templates, 17 message templates, 6 notification kinds, 8 upkeep jobs, 2 example packs |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`. The connector **HR and ERP** (expenses and payroll posting) needs ERP `>=0.1` and ships with this app |
@@ -351,6 +351,7 @@ Reports: 15 (see above; Training Compliance and Skills Matrix under Performance,
 | **Ferrum deprovisioning** | A leaver's sign-in ends on the relieving date, their work moves to their manager | None |
 | **Sign** (connector `hr-sign`, package `hr_sign`) | An offer letter and a new hire's document pack go for signature; a signed offer is accepted and both keep the sealed PDF | Sign 0.6 or later |
 | **Forms** (connector `hr-forms`, package `hr_forms`) | Engagement cycles: an anonymous survey to every active employee once, results by department | Forms 0.9 or later |
+| **Telecom** (connector `hr-telecom`, package `hr_telecom`) | A new hire's mobile number looked up (a landline gets no code), proven with a one-time code, and marked verified once | Telecom 0.9.3 or later |
 | **Studio** | Saved reports over slips drive payroll files; the **People** dashboard (headcount, joiners and leavers this month and by month, people by department, leave days), each figure read with the viewer's own rights | Studio and the example packs; the dashboard installs with Studio |
 | **MCP and REST** | AI agents and scripts under each person's permissions | An API key or sign-in |
 | **Country packs** | Statutory rules (contributions, taxes, returns) as formulas, tables and templates | Not shipped in this app |
@@ -432,6 +433,7 @@ People is compared with Workday HCM, SAP SuccessFactors, BambooHR, Rippling and 
 
 ### ✅ Recently shipped
 
+- [x] **0.27.0** The till's clock checks in the person at its screen; ledger postings through ERP's operations; the People dashboard; offer and onboarding documents for signature (Sign); engagement surveys (Forms); a new hire's mobile verified (Telecom).
 - [x] **0.25.3** The people directory as an operation for other apps (`hr.company.people`).
 - [x] **0.25.2** Reports group, filter and show only fields their caller reads.
 - [x] **0.25.1** Making an employee from an offer and a run's bank payment file need the right to change the offer or the run.

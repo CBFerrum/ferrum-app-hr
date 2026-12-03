@@ -17,6 +17,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1.43", features = ["serde-with-str", "maths"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "rust_decimal", "json", "migrate", "macros"] }
 tracing = "0.1"
 uuid = { version = "1.10", features = ["v4", "v7", "serde"] }
@@ -30,6 +31,8 @@ ferrum-app-sign = { git = "https://github.com/CBFerrum/ferrum-app-sign", branch 
 lopdf = { version = "0.45", default-features = false }
 # Its tests send an engagement survey through Forms (the package hr_forms).
 ferrum-app-forms = { git = "https://github.com/CBFerrum/ferrum-app-forms", branch = "main" }
+# Its tests check a new hire's mobile with Telecom's simulator (the package hr_telecom).
+ferrum-app-telecom = { git = "https://github.com/CBFerrum/ferrum-app-telecom", branch = "main" }
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 [lints.clippy]

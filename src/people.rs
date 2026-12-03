@@ -202,9 +202,12 @@ struct EmployeeHook;
 
 #[async_trait]
 impl DocHook for EmployeeHook {
-    async fn before_validate(&self, _hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
+    async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
         let name = person_name(&[s(doc, "first_name"), s(doc, "middle_name"), s(doc, "last_name")]);
         set(doc, "employee_name", name);
+        if crate::mobile::installed(hc) {
+            crate::mobile::number_changed(hc, doc).await?;
+        }
         Ok(())
     }
 
@@ -231,6 +234,8 @@ impl DocHook for EmployeeHook {
     async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
         match name {
             "record_training" => crate::talent::record_training(hc, doc, params).await.map(Some),
+            "verify_mobile" if crate::mobile::installed(hc) => crate::mobile::verify(hc, doc).await.map(Some),
+            "confirm_mobile" if crate::mobile::installed(hc) => crate::mobile::confirm(hc, doc, params).await.map(Some),
             _ => Ok(None),
         }
     }

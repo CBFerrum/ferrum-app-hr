@@ -19,6 +19,11 @@
   entity Engagement Cycle: Send the Survey invites every active employee of the company (or a department) once through
   `forms.form.send_survey`, giving Forms an address and the department only; Results reads `forms.form.results` by
   department, where a group under Forms' minimum is not shown; HR keeps how many were asked, never who.
+- **A new hire's mobile verified (HR-MOBILE).** New connector **HR and Telecom** (`hr-telecom` 0.1.0, package
+  `hr_telecom` 0.1.0): Verify Mobile looks the number up; a mobile (or one Telecom cannot tell) gets a one-time code,
+  a landline none; Enter the Code makes one attempt; Telecom's approval, checked against the verification's purpose and
+  the number, marks the employee Verified once; a simulated approval outside a sandbox marks nothing; a changed number
+  is unverified.
 
 ## 0.26.0
 

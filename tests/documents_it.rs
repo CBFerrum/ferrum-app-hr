@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use uuid::Uuid;
 
 /// HR's connector packages with apps this suite does not load (each has its own suite).
-const ELSEWHERE: &[&str] = &["hr_sign", "hr_forms"];
+const ELSEWHERE: &[&str] = &["hr_sign", "hr_forms", "hr_telecom"];
 
 const PW: &str = "Correct-Horse-9";
 
