@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.26.0
+
+Packages `hr` 0.14.0, `payroll` 0.9.0. New entities Benefit Plan, Benefit Enrolment (and their tables Eligible
+Employment Type, Dependant); new fields Overtime Rule's Paid As and Hours in a Pay Period, Overtime Request's Paid and
+Paid Through, Employee Check-in's Sent Late; a connection description offered turned off; People is installable.
+
+- **Benefits (hr-8).** Plans with eligibility and enrolment days; an employee enrols themselves inside them (HR at any
+  time) with dependants; submitting makes the contributions repeating additional salaries, once each, from the first
+  period not yet paid; End stops them with the last period paid; a paid enrolment is ended, not cancelled; a plan's
+  money terms are fixed while an enrolment uses it. Dependants are erased with the employee.
+- **Overtime paid (hr-10).** Compensation Pay on an Overtime Rule: hours x multiplier x (assignment base / hours in a
+  pay period), rounded to the company currency, paid once as an additional salary in the day's period or the first not
+  yet paid; cancelling the request takes it back until a slip paid it. Leave Type is needed only for Time Off rules.
+- **Clocks (S14-13).** A person's own check-in finds their employee; Edge punches (`attendance.punch`) and a clock
+  calling in (`hr_attendance_device`) become check-ins once.
+- **Without a connection (S13-A2).** An employee's own check-in is refused more than five minutes ahead of the server's
+  clock or older than seven days, for every caller (screens and API alike); one sent three minutes or more late says how
+  late. People's home keeps check-ins on the device with the position taken then and sends them when it can.
+- **Amounts at the currency's precision (hr-amount-precision).** A claim's amounts, a tax typed without a rate, an
+  advance and the payment actions' amount are refused where typed when finer than the company currency.
+- **Lists declared (declare-lists).** Holiday List's `weekdays` and Leave Policy's `employees` are declared list
+  parameters.
+- **Agents.** Every HR and payroll operation says what an agent may do; the decisions people make wait for a person.
+
 ## 0.25.3
 
 Package `hr` 0.13.2. No interface change.
