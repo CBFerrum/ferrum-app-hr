@@ -4,6 +4,10 @@
 
 - **The till's clock (HR-CLOCK-APP).** An app's check-in for the person at its screen finds their employee (`hr`
   0.14.1): another app (POS's clock) calls `hr.employee_checkin.create` and never names an employee.
+- **Ledger postings go through ERP's operations (hr-interapp).** Claims, payroll runs and slips, and loans post with
+  `accounting.company.post_entry` (merged and rounded by ERP) and reverse with `accounting.company.reverse_entries`
+  (each reversal dated like its original), once per key; ERP's crate is a dev-dependency only. `hr_erp` 0.5.2 and
+  `payroll_erp` 0.6.3 declare both uses; the connector `hr-erp` 0.6.0 needs HR 0.27 and ERP 0.44.
 
 ## 0.26.0
 

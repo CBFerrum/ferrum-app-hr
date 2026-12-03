@@ -58,8 +58,19 @@ async fn kernel() -> Arc<Kernel> {
     KERNEL
         .get_or_init(|| async {
             let url = std::env::var("FERRUM_HR_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_hr_test".into());
-            let db = Db::connect(DbConfig { url, max_connections: 24, ..Default::default() }).await.expect("connect");
-            sqlx::raw_sql("drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+            let db = Db::connect(DbConfig { url: url.clone(), max_connections: 24, ..Default::default() }).await.expect("connect");
+            sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;")
+                .execute(&db.pool)
+                .await
+                .expect("reset");
+            // The vault, open: HR's calls to ERP's ledger operations present its handle.
+            let opener = ferrum_kernel::vault::Opener {
+                database_url: url.clone(),
+                file: "/nonexistent/root.key".into(),
+                kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+                ..Default::default()
+            };
+            ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
             let mut packages = ferrum_domain::packages().expect("platform packages");
             packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
             packages.extend(ferrum_studio::packages().expect("studio's packages"));
@@ -69,7 +80,10 @@ async fn kernel() -> Arc<Kernel> {
             ferrum_domain::register(&mut hooks);
             hooks.app("erp", &[], ferrum_app_erp::register);
             ferrum_studio::register(&mut hooks);
-            ferrum_app_hr::register(&mut hooks);
+            // HR as the server registers it: its own vault handle, and its packages its own (their `uses` are HR's).
+            let hr_packages: Vec<String> = ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+            hooks.app("hr", &hr_packages, ferrum_app_hr::register);
+            hooks.own("hr", &hr_packages);
             for source in ferrum_app_erp::reports().into_iter().chain(ferrum_app_hr::reports()).chain(ferrum_studio::reports()) {
                 ferrum_domain::reports::add_source(source);
             }

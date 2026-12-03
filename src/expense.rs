@@ -4,10 +4,10 @@
 //! cancelling one moves the referenced document's paid amounts and status, so payments stay
 //! ordinary, reversible vouchers.
 
+use crate::ledger::{self, Entry, Line};
 use crate::people::company_account;
 use crate::{default_approver, lookup, notify, opt_date, require_approver, stamp_company, stored};
 use async_trait::async_trait;
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::util::{company, d, elevated, get, id, money, round, rows, s, set, sys};
 use ferrum_kernel::{Action, Doc, DocHook, Error, FieldError, HookCtx, HookRegistry, Result};
 use rust_decimal::Decimal;
@@ -149,7 +149,7 @@ impl DocHook for ClaimHook {
         // What a person typed is checked to the currency's precision here, where it was typed, never rounded away.
         let mut errors = Vec::new();
         let mut finer = |r: &Doc, table: &str, i: usize, f: &str| {
-            if let Some(m) = finer_than(d(r, f), p, &co.currency_code) {
+            if let Some(m) = finer_than(d(r, f), p) {
                 errors.push(FieldError::new(f, m).in_row(table, i));
             }
         };
@@ -296,15 +296,11 @@ impl DocHook for ClaimHook {
             }
             let account = id(&r, "default_account").ok_or_else(|| Error::invalid("an expense line has no account"))?;
             let remark = s(&r, "description").map(str::to_string).unwrap_or_else(|| format!("Expense of {name}"));
-            entry.lines.push(
-                Line::new(account, amount, &co.currency_code).cost_center(id(&r, "cost_center").or(cc)).project(id(&r, "project").or(project)).remarks(remark),
-            );
+            entry.lines.push(Line::new(account, amount).cost_center(id(&r, "cost_center").or(cc)).project(id(&r, "project").or(project)).remarks(remark));
         }
         for t in rows(doc, "taxes") {
             if let Some(account) = id(&t, "account_head") {
-                entry.lines.push(
-                    Line::new(account, d(&t, "tax_amount"), &co.currency_code).cost_center(cc).remarks(s(&t, "description").unwrap_or("Tax").to_string()),
-                );
+                entry.lines.push(Line::new(account, d(&t, "tax_amount")).cost_center(cc).remarks(s(&t, "description").unwrap_or("Tax").to_string()));
             }
         }
         let mut settled = Decimal::ZERO;
@@ -320,16 +316,16 @@ impl DocHook for ClaimHook {
                 )));
             }
             let account = id(&adv, "advance_account").ok_or_else(|| Error::invalid("the advance has no advance account"))?;
-            entry.lines.push(Line::new(account, -amount, &co.currency_code).against("EmployeeAdvance", adv_id).remarks(format!("Advance of {name} settled")));
+            entry.lines.push(Line::new(account, -amount).against("EmployeeAdvance", adv_id).remarks(format!("Advance of {name} settled")));
             update_advance(hc, &adv, "claimed_amount", d(&adv, "claimed_amount") + amount).await?;
             settled += amount;
         }
         let payable = d(doc, "grand_total") - settled;
         if payable > Decimal::ZERO {
             let account = id(doc, "payable_account").ok_or_else(|| Error::field("payable_account", "is required"))?;
-            entry.lines.push(Line::new(account, -payable, &co.currency_code).against("ExpenseClaim", me).remarks(format!("Payable to {name}")));
+            entry.lines.push(Line::new(account, -payable).against("ExpenseClaim", me).remarks(format!("Payable to {name}")));
         }
-        ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+        ledger::post(hc, entry, format!("post:{me}")).await?;
         let mut v = Doc::new();
         set(&mut v, "status", if payable > Decimal::ZERO { "Unpaid" } else { "Paid" });
         hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, "ExpenseClaim", me, v).await
@@ -346,7 +342,7 @@ impl DocHook for ClaimHook {
         let me = id(doc, "id").ok_or_else(|| Error::internal("claim without id"))?;
         if s(doc, "status") != Some("Rejected") {
             let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
-            ledger::reverse(hc.tx, hc.ctx, "ExpenseClaim", me, hc.ctx.today(), co.precision).await?;
+            ledger::reverse(hc, co.id, "ExpenseClaim", me, format!("reverse:{me}")).await?;
             for a in rows(doc, "advances") {
                 let amount = d(&a, "allocated_amount");
                 let Some(adv_id) = id(&a, "employee_advance").filter(|_| amount > Decimal::ZERO) else { continue };
@@ -389,7 +385,7 @@ impl DocHook for ClaimHook {
                 let outstanding = d(doc, "outstanding_amount");
                 let cid = id(doc, "company").unwrap_or_default();
                 let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
-                let amount = amount_param(params, outstanding, co.precision, &co.currency_code)?;
+                let amount = amount_param(params, outstanding, co.precision)?;
                 let payable = id(doc, "payable_account").ok_or_else(|| Error::field("payable_account", "is required"))?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark =
@@ -413,7 +409,7 @@ impl DocHook for AdvanceHook {
         let Some(cid) = id(doc, "company") else { return Ok(()) };
         let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
         set(doc, "currency", co.currency_id.to_string());
-        if let Some(m) = finer_than(d(doc, "advance_amount"), co.precision, &co.currency_code) {
+        if let Some(m) = finer_than(d(doc, "advance_amount"), co.precision) {
             return Err(Error::field("advance_amount", m));
         }
         if id(doc, "advance_account").is_none() || crate::self_service(hc.ctx, "EmployeeAdvance") {
@@ -465,13 +461,13 @@ impl DocHook for AdvanceHook {
         let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
         match name {
             "make_payment_entry" => {
-                let amount = amount_param(params, d(doc, "advance_amount") - d(doc, "paid_amount"), co.precision, &co.currency_code)?;
+                let amount = amount_param(params, d(doc, "advance_amount") - d(doc, "paid_amount"), co.precision)?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark = format!("Payment of employee advance {number} to {who}");
                 payment_entry(hc, doc, "Employee Advance", &[(account, amount), (bank, -amount)], params, remark).await.map(Some)
             }
             "make_return_entry" => {
-                let amount = amount_param(params, unsettled(doc), co.precision, &co.currency_code)?;
+                let amount = amount_param(params, unsettled(doc), co.precision)?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark = format!("Return of unused employee advance {number} by {who}");
                 payment_entry(hc, doc, "Employee Advance Return", &[(bank, amount), (account, -amount)], params, remark).await.map(Some)

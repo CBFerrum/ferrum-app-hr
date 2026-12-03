@@ -21,10 +21,10 @@
 use super::formula::{Formula, LookupRow, Tables, Vars, annual_tax};
 use super::{FLAGS, assignment_on, row_formula, run};
 use crate::calendar::{employee_holidays, working_days};
+use crate::ledger;
 use crate::{lookup, opt_date, stamp_company};
 use async_trait::async_trait;
 use chrono::{Datelike, NaiveDate};
-use ferrum_app_erp::ledger;
 use ferrum_domain::util::{Company, b, company, d, elevated, get, id, money, round, rows, s, set, sys};
 use ferrum_kernel::{Doc, DocHook, Error, FieldError, HookCtx, Result};
 use rust_decimal::prelude::ToPrimitive;
@@ -1220,11 +1220,12 @@ impl DocHook for SlipHook {
             match (&late, id(doc, "payroll_entry")) {
                 (_, None) => {
                     let payable = crate::people::company_account(hc, cid, "pay_payroll_payable_account", "payroll payable account").await?;
-                    run::post_accrual(hc, cid, source, on, std::slice::from_ref(doc), payable, None, Decimal::ONE).await?;
+                    run::post_accrual(hc, cid, source, on, std::slice::from_ref(doc), payable, None, Decimal::ONE, format!("accrue:{me}")).await?;
                 }
                 (Some(pe), Some(_)) => {
                     let payable = id(pe, "payroll_payable_account").ok_or_else(|| Error::field("payroll_payable_account", "is required"))?;
-                    run::post_accrual(hc, cid, source, on, std::slice::from_ref(doc), payable, id(pe, "cost_center"), Decimal::ONE).await?;
+                    run::post_accrual(hc, cid, source, on, std::slice::from_ref(doc), payable, id(pe, "cost_center"), Decimal::ONE, format!("accrue:{me}"))
+                        .await?;
                 }
                 _ => {}
             }
@@ -1299,13 +1300,14 @@ impl DocHook for SlipHook {
             let cid = id(doc, "company").unwrap_or_default();
             let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
             let today = hc.ctx.today();
-            let reversed = ledger::reverse(hc.tx, hc.ctx, "SalarySlip", me, today, co.precision).await?;
+            let reversed = ledger::reverse(hc, co.id, "SalarySlip", me, format!("reverse:{me}")).await?;
             if reversed == 0
                 && let Some(pe) = submitted_run(hc, doc).await?
             {
                 let payable = id(&pe, "payroll_payable_account").ok_or_else(|| Error::field("payroll_payable_account", "is required"))?;
                 let source = ("SalarySlip", me, s(doc, "number").map(str::to_string));
-                run::post_accrual(hc, cid, source, today, std::slice::from_ref(doc), payable, id(&pe, "cost_center"), -Decimal::ONE).await?;
+                run::post_accrual(hc, cid, source, today, std::slice::from_ref(doc), payable, id(&pe, "cost_center"), -Decimal::ONE, format!("takeback:{me}"))
+                    .await?;
             }
         }
         super::payments::unallocate(hc, me).await?;

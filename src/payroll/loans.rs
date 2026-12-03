@@ -12,11 +12,11 @@
 //! its instalment back to the next slip that is made: nothing lost, nothing deducted twice.
 
 use crate::expense::bank_param;
+use crate::ledger::{self, Entry, Line};
 use crate::people::company_account;
 use crate::{lookup, opt_date, stamp_company};
 use async_trait::async_trait;
 use chrono::{Datelike, Duration, Months, NaiveDate};
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::util::{company, d, id, money, round, rows, s, set, sys};
 use ferrum_kernel::{Doc, DocHook, Error, HookCtx, Result};
 use rust_decimal::{Decimal, MathematicalOps};
@@ -195,17 +195,17 @@ pub(crate) async fn slip_rows(
 
 /// The ledger lines of a slip's loan repayments (`sign` −1: taken back): the loan account credited
 /// with the principal against the loan, the interest account with the interest.
-pub(crate) async fn accrual_lines(hc: &mut HookCtx<'_>, slip: &Doc, currency: &str, sign: Decimal, name: &str) -> Result<Vec<Line>> {
+pub(crate) async fn accrual_lines(hc: &mut HookCtx<'_>, slip: &Doc, sign: Decimal, name: &str) -> Result<Vec<Line>> {
     let mut lines = Vec::new();
     for r in rows(slip, "loans") {
         let Some(loan) = lookup(hc, ENTITY, id(&r, "loan")).await? else { continue };
         let lid = id(&loan, "id").unwrap_or_default();
         let number = s(&loan, "number").unwrap_or_default().to_string();
         let account = id(&loan, "loan_account").ok_or_else(|| Error::invalid(format!("employee loan {number} has no loan account")))?;
-        lines.push(Line::new(account, -sign * d(&r, "principal"), currency).against(ENTITY, lid).remarks(format!("Loan {number} repaid by {name}")));
+        lines.push(Line::new(account, -sign * d(&r, "principal")).against(ENTITY, lid).remarks(format!("Loan {number} repaid by {name}")));
         if !d(&r, "interest").is_zero() {
             let interest = id(&loan, "interest_income_account").ok_or_else(|| Error::invalid(format!("employee loan {number} has no interest account")))?;
-            lines.push(Line::new(interest, -sign * d(&r, "interest"), currency).remarks(format!("Interest on loan {number} from {name}")));
+            lines.push(Line::new(interest, -sign * d(&r, "interest")).remarks(format!("Interest on loan {number} from {name}")));
         }
     }
     Ok(lines)
@@ -329,16 +329,16 @@ pub(crate) async fn open_for(hc: &mut HookCtx<'_>, employee: Uuid) -> Result<Vec
 }
 
 /// Posts one entry of the loan: `lines` are (account, signed amount, against the loan).
-async fn post(hc: &mut HookCtx<'_>, loan: &Doc, on: NaiveDate, memo: String, lines: &[(Uuid, Decimal, bool)]) -> Result<()> {
+async fn post(hc: &mut HookCtx<'_>, loan: &Doc, on: NaiveDate, memo: String, lines: &[(Uuid, Decimal, bool)], key: String) -> Result<()> {
     let co = company(hc.kernel, hc.ctx, hc.tx, id(loan, "company").unwrap_or_default()).await?;
     let lid = id(loan, "id").unwrap_or_default();
     let mut entry = Entry::new(co.id, on, ENTITY, lid, s(loan, "number").map(str::to_string));
     entry.memo = Some(memo);
     for (account, amount, against) in lines {
-        let line = Line::new(*account, *amount, &co.currency_code);
+        let line = Line::new(*account, *amount);
         entry.lines.push(if *against { line.against(ENTITY, lid) } else { line });
     }
-    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    ledger::post(hc, entry, key).await?;
     Ok(())
 }
 
@@ -405,7 +405,7 @@ impl DocHook for LoanHook {
         let amount = d(doc, "loan_amount");
         let memo = format!("Loan to {}", s(doc, "employee_name").unwrap_or_default());
         let on = opt_date(doc, "posting_date").unwrap_or_else(|| hc.ctx.today());
-        post(hc, doc, on, memo, &[(account, amount, true), (bank, -amount, false)]).await?;
+        post(hc, doc, on, memo, &[(account, amount, true), (bank, -amount, false)], format!("disburse:{}", id(doc, "id").unwrap_or_default())).await?;
         refresh(hc, id(doc, "id").unwrap_or_default()).await
     }
 
@@ -425,7 +425,7 @@ impl DocHook for LoanHook {
     async fn on_cancel(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
         let me = id(doc, "id").unwrap_or_default();
         let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
-        ledger::reverse(hc.tx, hc.ctx, ENTITY, me, hc.ctx.today(), co.precision).await?;
+        ledger::reverse(hc, co.id, ENTITY, me, format!("reverse:{me}")).await?;
         let mut v = Doc::new();
         set(&mut v, "status", "Cancelled");
         hc.kernel.set_values_tx(&sys(hc.ctx), hc.tx, ENTITY, me, v).await
@@ -480,7 +480,15 @@ impl DocHook for LoanHook {
                 }
                 let on = date_param(params, "posting_date")?.unwrap_or_else(|| hc.ctx.today());
                 let bank = bank_param(hc, params, id(doc, "company").unwrap_or_default(), None).await?;
-                post(hc, doc, on, format!("{label} repaid outside salary"), &[(bank, amount, false), (account, -amount, true)]).await?;
+                post(
+                    hc,
+                    doc,
+                    on,
+                    format!("{label} repaid outside salary"),
+                    &[(bank, amount, false), (account, -amount, true)],
+                    format!("repay:{me}:{}", left.normalize()),
+                )
+                .await?;
                 let e = json!({"event_date": on.to_string(), "event_type": "Repayment", "amount": money(amount), "account": bank.to_string(),
                                "reason": text_param(params, "reason")});
                 event(hc, me, Some(e), None).await?;
@@ -494,7 +502,7 @@ impl DocHook for LoanHook {
                     .ok_or_else(|| Error::field("account", "choose the account that bears it"))?;
                 let reason = text_param(params, "reason").ok_or_else(|| Error::field("reason", "say why the loan is written off"))?;
                 let on = date_param(params, "posting_date")?.unwrap_or_else(|| hc.ctx.today());
-                post(hc, doc, on, format!("{label} written off: {reason}"), &[(to, left, false), (account, -left, true)]).await?;
+                post(hc, doc, on, format!("{label} written off: {reason}"), &[(to, left, false), (account, -left, true)], format!("writeoff:{me}")).await?;
                 let e = json!({"event_date": on.to_string(), "event_type": "Write-off", "amount": money(left), "account": to.to_string(), "reason": reason});
                 event(hc, me, Some(e), None).await?;
                 format!("{label} is written off: {} no longer owed", left.normalize())

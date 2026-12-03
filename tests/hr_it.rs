@@ -22,6 +22,7 @@ static RT: LazyLock<tokio::runtime::Runtime> =
     // Same runtime shape as the server: unoptimized async hook chains need more than 2 MiB.
     LazyLock::new(|| tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap());
 static KERNEL: tokio::sync::OnceCell<Arc<Kernel>> = tokio::sync::OnceCell::const_new();
+static OLD_KERNEL: tokio::sync::OnceCell<Arc<Kernel>> = tokio::sync::OnceCell::const_new();
 
 /// Files kept in memory (a payroll run's bank files).
 #[derive(Default)]
@@ -42,44 +43,69 @@ impl ferrum_kernel::files::FileStore for MemFiles {
     }
 }
 
+fn test_url() -> String {
+    std::env::var("FERRUM_HR_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_hr_test".into())
+}
+
 async fn kernel() -> Arc<Kernel> {
-    KERNEL
+    KERNEL.get_or_init(|| boot(test_url(), None)).await.clone()
+}
+
+/// A second kernel, on its own database (the suite's name with `_old`, made when missing), whose ERP offers
+/// `accounting` at `0.4.3`: older than HR's connector was built for.
+async fn older_accounting_kernel() -> Arc<Kernel> {
+    OLD_KERNEL
         .get_or_init(|| async {
-            let url = std::env::var("FERRUM_HR_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_hr_test".into());
-            let db = Db::connect(DbConfig { url: url.clone(), max_connections: 24, ..Default::default() }).await.expect("connect");
-            sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;")
-                .execute(&db.pool)
-                .await
-                .expect("reset");
-            // The vault, open: a connection's secrets (the clock's token) are kept there.
-            let opener = ferrum_kernel::vault::Opener {
-                database_url: url.clone(),
-                file: "/nonexistent/root.key".into(),
-                kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
-                ..Default::default()
-            };
-            ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
-            let mut packages = ferrum_domain::packages().expect("platform packages");
-            packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-            packages.extend(ferrum_app_hr::packages().expect("app packages"));
-            let catalog = Catalog::from_packages(packages).expect("catalog");
-            let mut hooks = HookRegistry::default();
-            ferrum_domain::register(&mut hooks);
-            hooks.app("erp", &[], ferrum_app_erp::register);
-            for source in ferrum_app_erp::reports() {
-                ferrum_domain::reports::add_source(source);
+            let url = test_url();
+            let (server, name) = url.rsplit_once('/').expect("a database url");
+            let name = format!("{}_old", name.split('?').next().unwrap_or(name));
+            let admin = Db::connect(DbConfig { url: url.clone(), max_connections: 1, ..Default::default() }).await.expect("connect");
+            let there: Option<i32> = sqlx::query_scalar("select 1 from pg_database where datname = $1").bind(&name).fetch_optional(&admin.pool).await.unwrap();
+            if there.is_none() {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("create database {name}"))).execute(&admin.pool).await.expect("create the second database");
             }
-            ferrum_app_hr::register(&mut hooks);
-            for source in ferrum_app_hr::reports() {
-                ferrum_domain::reports::add_source(source);
-            }
-            let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
-            k.set_file_store(Arc::new(MemFiles::default()));
-            ferrum_domain::maintenance(&k).await.expect("journal partitions");
-            k
+            boot(format!("{server}/{name}"), Some("0.4.3")).await
         })
         .await
         .clone()
+}
+
+/// A kernel with ERP and HR registered as the server does; `accounting` at another version when given.
+async fn boot(url: String, accounting: Option<&str>) -> Arc<Kernel> {
+    let db = Db::connect(DbConfig { url: url.clone(), max_connections: 24, ..Default::default() }).await.expect("connect");
+    sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;").execute(&db.pool).await.expect("reset");
+    // The vault, open: a connection's secrets (the clock's token) are kept there.
+    let opener = ferrum_kernel::vault::Opener {
+        database_url: url.clone(),
+        file: "/nonexistent/root.key".into(),
+        kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+        ..Default::default()
+    };
+    ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
+    let mut packages = ferrum_domain::packages().expect("platform packages");
+    packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
+    packages.extend(ferrum_app_hr::packages().expect("app packages"));
+    if let Some(v) = accounting {
+        packages.iter_mut().filter(|p| p.manifest.package == "accounting").for_each(|p| p.manifest.version = v.to_string());
+    }
+    let catalog = Catalog::from_packages(packages).expect("catalog");
+    let mut hooks = HookRegistry::default();
+    ferrum_domain::register(&mut hooks);
+    hooks.app("erp", &[], ferrum_app_erp::register);
+    for source in ferrum_app_erp::reports().into_iter().filter(|_| accounting.is_none()) {
+        ferrum_domain::reports::add_source(source);
+    }
+    // HR as the server registers it: its own vault handle, and its packages its own (their `uses` are HR's).
+    let hr_packages: Vec<String> = ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    hooks.app("hr", &hr_packages, ferrum_app_hr::register);
+    hooks.own("hr", &hr_packages);
+    for source in ferrum_app_hr::reports().into_iter().filter(|_| accounting.is_none()) {
+        ferrum_domain::reports::add_source(source);
+    }
+    let k = Kernel::boot(db, catalog, hooks, KernelSettings::default(), None).await.expect("boot");
+    k.set_file_store(Arc::new(MemFiles::default()));
+    ferrum_domain::maintenance(&k).await.expect("journal partitions");
+    k
 }
 
 fn run<F: std::future::Future<Output = ()> + Send + 'static>(scenario: F) {
@@ -2264,7 +2290,10 @@ impl T {
     }
 
     async fn with(slug: &str, packages: &[&str]) -> T {
-        let k = kernel().await;
+        T::on(kernel().await, slug, packages).await
+    }
+
+    async fn on(k: Arc<Kernel>, slug: &str, packages: &[&str]) -> T {
         let tenant = k
             .create_tenant(NewTenant {
                 slug: slug.into(),
@@ -7160,5 +7189,191 @@ fn a_report_leaves_out_columns_the_caller_cannot_read() {
         let hr = t.user(&format!("hr@{slug}.test"), &["HR Manager"]).await;
         let theirs = t.report(&hr, "employee_directory", &[]).await.unwrap();
         assert_eq!(row(&theirs, "employee_name", "Asha Test")["cell_number"], json!("+919876543210"));
+    });
+}
+
+// ───────────── hr-interapp-2: the ledger through ERP's operations ─────────────
+
+/// Receipts of the gate for `capability` under `key` (HR's own key: the gate prefixes `hr:`).
+async fn receipts(t: &T, capability: &str, key: &str) -> i64 {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    sqlx::query_scalar("select count(*) from logic_effect where tenant_id = $1 and capability = $2 and effect_key = $3")
+        .bind(t.tenant)
+        .bind(capability)
+        .bind(format!("hr:{key}"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+/// (entries, reversals, the reversals' dates) posted for one source record.
+async fn entries_of(t: &T, entity: &str, id: Uuid) -> (i64, i64, Vec<chrono::NaiveDate>) {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    let rows: Vec<(Option<Uuid>, chrono::NaiveDate)> =
+        sqlx::query_as("select reversal_of, posting_date from journal_entry where tenant_id = $1 and source_entity = $2 and source_id = $3")
+            .bind(t.tenant)
+            .bind(entity)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    let reversals: Vec<chrono::NaiveDate> = rows.iter().filter(|r| r.0.is_some()).map(|r| r.1).collect();
+    (rows.len() as i64 - reversals.len() as i64, reversals.len() as i64, reversals)
+}
+
+#[test]
+fn an_expense_claim_posts_once_through_erp_s_operation() {
+    run(async {
+        let t = T::new("hrlg1").await;
+        let hr = t.user("hr@hrlg1.test", &["HR Manager"]).await;
+        let e = t.employee("Eli", json!({})).await;
+        let food = t.one("ExpenseClaimType", json!({"expense_type": "Food"})).await;
+        let claim = t
+            .ins(&hr, "ExpenseClaim", json!({"employee": e["id"], "posting_date": "2026-10-12", "expenses": [{"expense_date": "2026-10-12", "expense_type": food["id"], "amount": "300.00"}]}))
+            .await;
+        let id = uid(&claim);
+        t.trans(&hr, "ExpenseClaim", id, "Approve").await.expect("approve");
+        assert_eq!(entries_of(&t, "ExpenseClaim", id).await.0, 1, "one entry for the claim");
+        let debit: Decimal = {
+            let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+            sqlx::query_scalar("select total_debit from journal_entry where tenant_id = $1 and source_entity = 'ExpenseClaim' and source_id = $2")
+                .bind(t.tenant)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        };
+        assert_eq!(debit, n("300"));
+        assert_eq!(receipts(&t, "accounting.company.post_entry", &format!("post:{id}")).await, 1, "posted through ERP's operation, under the claim's key");
+        t.trans(&hr, "ExpenseClaim", id, "Cancel").await.expect("cancel");
+        let (_, reversals, dates) = entries_of(&t, "ExpenseClaim", id).await;
+        assert_eq!((reversals, dates), (1, vec![chrono::NaiveDate::from_ymd_opt(2026, 10, 12).unwrap()]), "dated like the claim, its period open");
+        assert_eq!(receipts(&t, "accounting.company.reverse_entries", &format!("reverse:{id}")).await, 1);
+        assert_eq!(t.gl("Administrative Expenses").await, Decimal::ZERO);
+    });
+}
+
+#[test]
+fn two_repayments_of_a_loan_on_one_day_post_two_entries() {
+    run(async {
+        let p = P::new("hrlg2").await;
+        let asha = p.hire("Asha", "100000").await;
+        let loan =
+            p.t.ins_submit(
+                &p.pm,
+                "EmployeeLoan",
+                json!({"employee": asha["id"], "loan_amount": "1000.00", "posting_date": "2026-08-25", "repayment_start_date": "2026-09-01",
+                       "purpose": "Housing", "repayment_periods": 5}),
+            )
+            .await;
+        let id = uid(&loan);
+        p.t.act(&p.pm, "EmployeeLoan", id, "repay", json!({"amount": "200.00", "posting_date": "2026-08-28"})).await;
+        p.t.act(&p.pm, "EmployeeLoan", id, "repay", json!({"amount": "300.00", "posting_date": "2026-08-28"})).await;
+        assert_eq!(entries_of(&p.t, "EmployeeLoan", id).await.0, 3, "the disbursement and two repayments");
+        assert_eq!(p.t.gl("Employee Loans").await, n("500"), "the second repayment is its own posting, not the first one's receipt");
+        assert_eq!(receipts(&p.t, "accounting.company.post_entry", &format!("repay:{id}:1000")).await, 1);
+        assert_eq!(receipts(&p.t, "accounting.company.post_entry", &format!("repay:{id}:800")).await, 1);
+    });
+}
+
+#[test]
+fn a_payroll_run_of_six_hundred_lines_posts_one_merged_entry() {
+    run(async {
+        let p = P::new("hrlg3").await;
+        let t = &p.t;
+        let withheld = t.account("Withholding Tax Payable").await;
+        let mut earnings = Vec::new();
+        let mut deductions = Vec::new();
+        for (name, abbr, kind, formula) in [
+            ("Basic", "B5", "Earning", "base * 0.5"),
+            ("House Rent", "H5", "Earning", "base * 0.3"),
+            ("Special", "S5", "Earning", "base * 0.2"),
+            ("Welfare", "W5", "Deduction", "base * 0.01"),
+            ("Canteen", "C5", "Deduction", "base * 0.02"),
+        ] {
+            let mut v = json!({"component_name": name, "abbr": abbr, "component_type": kind, "amount_based_on_formula": true, "formula": formula});
+            if kind == "Deduction" {
+                v["accounts"] = json!([{"company": t.c(), "account": withheld}]);
+            }
+            let c = t.ins(&p.pm, "SalaryComponent", v).await;
+            let into = if kind == "Earning" { &mut earnings } else { &mut deductions };
+            into.push(json!({"salary_component": c["id"]}));
+        }
+        let st = t
+            .ins_submit(
+                &p.pm,
+                "SalaryStructure",
+                json!({"structure_name": "Five", "company": t.c(), "payroll_frequency": "Monthly", "earnings": earnings, "deductions": deductions}),
+            )
+            .await;
+        for i in 0..120 {
+            let e = t.employee(&format!("E{i:03}"), json!({})).await;
+            t.ins_submit(
+                &p.pm,
+                "SalaryStructureAssignment",
+                json!({"employee": e["id"], "salary_structure": st["id"], "from_date": "2026-04-01", "base": "30000", "income_tax_slab": p.slab["id"]}),
+            )
+            .await;
+        }
+        let run_id = p.run("2026-09-01", "2026-09-30", true).await;
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let entries: Vec<(Uuid, Decimal, Decimal)> = sqlx::query_as(
+            "select id, total_debit, total_credit from journal_entry where tenant_id = $1 and source_entity = 'PayrollEntry' and source_id = $2",
+        )
+        .bind(t.tenant)
+        .bind(run_id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(entries.len(), 1, "one entry for the run");
+        assert_eq!(entries[0].1, entries[0].2, "debits equal credits");
+        let doubled: i64 = sqlx::query_scalar(
+            "select count(*) from (select account_id, cost_center_id, against_id from journal_line where tenant_id = $1 and entry_id = $2 \
+             group by 1, 2, 3 having count(*) > 1) x",
+        )
+        .bind(t.tenant)
+        .bind(entries[0].0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(doubled, 0, "one line per account, cost center and slip: ERP merged the 600 component lines");
+    });
+}
+
+#[test]
+fn a_corrected_slip_s_journals_go_when_its_run_is_cancelled() {
+    run(async {
+        let p = P::new("hrlg4").await;
+        let (asha, _ben) = (p.hire("Asha", "30000").await, p.hire("Ben", "30000").await);
+        let run_id = p.run("2026-09-01", "2026-09-30", true).await;
+        let slip = p.slip(&asha, "2026-09-01").await;
+        p.correct(&slip).await;
+        assert_eq!(receipts(&p.t, "accounting.company.post_entry", &format!("takeback:{}", uid(&slip))).await, 1, "its share taken back");
+        p.t.k.cancel(&p.pm, "PayrollEntry", run_id, None).await.expect("cancel the run");
+        let mut tx = p.t.k.db.tenant_tx(p.t.tenant).await.unwrap();
+        let left: i64 =
+            sqlx::query_scalar("select count(*) from (select account_id from journal_line where tenant_id = $1 group by 1 having sum(debit - credit) <> 0) x")
+                .bind(p.t.tenant)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "nothing of the slip or the run left unreversed");
+    });
+}
+
+#[test]
+fn without_erp_s_operation_the_claim_says_what_is_missing() {
+    run(async {
+        let t = T::on(older_accounting_kernel().await, "hrlg5", &["hr_erp", "payroll_erp"]).await;
+        let hr = t.user("hr@hrlg5.test", &["HR Manager"]).await;
+        let e = t.employee("Eli", json!({})).await;
+        let food = t.one("ExpenseClaimType", json!({"expense_type": "Food"})).await;
+        let claim = t
+            .ins(&hr, "ExpenseClaim", json!({"employee": e["id"], "posting_date": "2026-10-12", "expenses": [{"expense_date": "2026-10-12", "expense_type": food["id"], "amount": "300"}]}))
+            .await;
+        refused(
+            t.trans(&hr, "ExpenseClaim", uid(&claim), "Approve").await,
+            "Posting to the ledger needs accounting.company.post_entry, which is not installed here",
+        );
     });
 }

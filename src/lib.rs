@@ -14,7 +14,10 @@ mod attendance;
 mod calendar;
 mod documents;
 mod expense;
+mod gate;
+mod keys;
 mod leave;
+mod ledger;
 mod overtime;
 mod payroll;
 mod people;
@@ -31,13 +34,16 @@ use ferrum_kernel::{Access, Action, Ctx, Doc, Error, HookCtx, HookRegistry, Kern
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Registers this package's document hooks.
 /// The connector packages with ERP: expense claims and advances (`hr_erp`) and payroll's postings
 /// (`payroll_erp`), which the connector app `hr-erp` installs.
 pub const HR_ERP: &str = "hr_erp";
 pub const PAYROLL_ERP: &str = "payroll_erp";
 
+/// Registers this app's hooks. Call it inside the platform's registration of the app, `hooks.app("hr", …)`: it takes
+/// its own vault handle there, which its calls to other apps' operations present (`keys.rs`, `gate.rs`).
 pub fn register(h: &mut HookRegistry) {
+    let site: Arc<dyn ferrum_kernel::Site> = Arc::new(site::HrSite);
+    keys::remember(&site, h.vault());
     // First, so a refused self-service write fails before any other check. Every hook's
     // `before_validate` (which may derive the employee) still runs before any `validate`.
     people::register_self_service(h);
@@ -51,7 +57,7 @@ pub fn register(h: &mut HookRegistry) {
     overtime::register(h);
     h.register("EmployeeDocument", Arc::new(documents::DocumentHook));
     payroll::register(h);
-    h.add_site("hr", Arc::new(site::HrSite));
+    h.add_site("hr", site);
 }
 
 /// This package's reports.
@@ -238,5 +244,13 @@ mod interface_tests {
         let ui = ferrum_apps::ui::prepare("hr", files).expect("ui/dist is an interface release");
         assert!(UI.iter().any(|(p, _)| *p == "index.html") && !UI.iter().any(|(p, _)| p.starts_with('.')), "{}", ui.digest);
         ferrum_apps::AppManifest::parse(CONNECTOR_MANIFEST).expect("connectors/erp/app.yaml");
+    }
+
+    #[test]
+    fn the_erp_crate_is_a_dev_dependency_only() {
+        let manifest = include_str!("../Cargo.toml");
+        let deps = manifest.split("[dependencies]").nth(1).expect("[dependencies]");
+        let deps = deps.split("\n[").next().unwrap_or_default();
+        assert!(!deps.contains("ferrum-app-erp"), "HR reaches ERP through its operations, not its crate:\n{deps}");
     }
 }

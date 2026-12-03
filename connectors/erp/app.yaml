@@ -4,7 +4,7 @@
 # with HR.
 id: hr-erp
 name: HR and ERP
-version: 0.5.0
+version: 0.6.0
 publisher: cbferrum
 summary: Expense claims, advances and payroll posted to ERP's ledger
 categories: [connector, hr, finance]
@@ -13,6 +13,6 @@ homepage: https://github.com/CBFerrum/ferrum-app-hr
 support: https://github.com/CBFerrum/ferrum-app-hr/issues
 runtime: native
 platform: ">=0.4.0, <0.5"
-requires: {hr: ">=0.2", erp: ">=0.1"}
+requires: {hr: ">=0.27", erp: ">=0.44"}
 packages: [hr_erp, payroll_erp]
 uninstall: ask

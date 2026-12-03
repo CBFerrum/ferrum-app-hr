@@ -8,11 +8,11 @@
 //! named for it.
 
 use crate::expense::{amount_param, bank_param, payment_entry};
+use crate::ledger::{self, Entry, Line};
 use crate::people::company_account;
 use crate::{lookup, opt_date};
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use ferrum_app_erp::ledger::{self, Entry, Line};
 use ferrum_domain::util::{b, company, d, elevated, find, get, id, money, rows, s, set, sys};
 use ferrum_kernel::{Action, Doc, DocHook, Error, FieldError, Filter, HookCtx, Result};
 use rust_decimal::Decimal;
@@ -77,6 +77,7 @@ pub(crate) async fn post_accrual(
     payable: Uuid,
     default_cc: Option<Uuid>,
     sign: Decimal,
+    key: String,
 ) -> Result<()> {
     let co = company(hc.kernel, hc.ctx, hc.tx, company_id).await?;
     let default_cc = default_cc.or(co.account("default_cost_center"));
@@ -94,31 +95,27 @@ pub(crate) async fn post_accrual(
                     continue;
                 }
                 let (account, expense) = component_account(hc, &mut accounts, id(&r, "salary_component").unwrap_or_default(), company_id).await?;
-                entry.lines.push(Line::new(account, sign * side * d(&r, "amount"), &co.currency_code).cost_center(cc));
+                entry.lines.push(Line::new(account, sign * side * d(&r, "amount")).cost_center(cc));
                 if table == "employer_contributions" {
-                    entry
-                        .lines
-                        .push(Line::new(expense, sign * d(&r, "amount"), &co.currency_code).cost_center(cc).remarks(format!("Employer's share for {name}")));
+                    entry.lines.push(Line::new(expense, sign * d(&r, "amount")).cost_center(cc).remarks(format!("Employer's share for {name}")));
                 }
             }
         }
         let adjusted = d(slip, "adjustment_amount");
         if !adjusted.is_zero() {
             let expense = company_account(hc, company_id, "pay_salary_expense_account", "default salary expense account").await?;
-            entry.lines.push(
-                Line::new(expense, sign * adjusted, &co.currency_code).cost_center(cc).remarks(format!("Pay adjustments of periods already paid, {name}")),
-            );
+            entry.lines.push(Line::new(expense, sign * adjusted).cost_center(cc).remarks(format!("Pay adjustments of periods already paid, {name}")));
         }
-        let loan_lines = super::loans::accrual_lines(hc, slip, &co.currency_code, sign, &name).await?;
+        let loan_lines = super::loans::accrual_lines(hc, slip, sign, &name).await?;
         entry.lines.extend(loan_lines.into_iter().map(|l| l.cost_center(cc)));
         let slip_id = id(slip, "id").unwrap_or_default();
         for (amount, what) in [(d(slip, "net_pay"), "Net pay"), (d(slip, "recovery_amount"), "Excess pay recovered from")] {
             if !amount.is_zero() {
-                entry.lines.push(Line::new(payable, -sign * amount, &co.currency_code).against("SalarySlip", slip_id).remarks(format!("{what} {name}")));
+                entry.lines.push(Line::new(payable, -sign * amount).against("SalarySlip", slip_id).remarks(format!("{what} {name}")));
             }
         }
     }
-    ledger::post(hc.tx, hc.ctx, entry, co.precision).await?;
+    ledger::post(hc, entry, key).await?;
     Ok(())
 }
 
@@ -397,8 +394,18 @@ impl RunHook {
             let cid = id(doc, "company").unwrap_or_default();
             let payable = id(doc, "payroll_payable_account").ok_or_else(|| Error::field("payroll_payable_account", "is required"))?;
             let on = opt_date(doc, "posting_date").unwrap_or_else(|| hc.ctx.today());
-            post_accrual(hc, cid, ("PayrollEntry", me, s(doc, "number").map(str::to_string)), on, &slips, payable, id(doc, "cost_center"), Decimal::ONE)
-                .await?;
+            post_accrual(
+                hc,
+                cid,
+                ("PayrollEntry", me, s(doc, "number").map(str::to_string)),
+                on,
+                &slips,
+                payable,
+                id(doc, "cost_center"),
+                Decimal::ONE,
+                format!("accrue:{me}"),
+            )
+            .await?;
         }
         let mut flags = Doc::new();
         flags.insert("salary_slips_submitted".into(), json!(true));
@@ -511,7 +518,7 @@ impl DocHook for RunHook {
         let me = id(doc, "id").unwrap_or_default();
         if super::posts(hc) {
             let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
-            ledger::reverse(hc.tx, hc.ctx, "PayrollEntry", me, hc.ctx.today(), co.precision).await?;
+            ledger::reverse(hc, co.id, "PayrollEntry", me, format!("reverse:{me}")).await?;
         }
         let sctx = sys(hc.ctx);
         for (status, cancel) in [(1, true), (0, false)] {
@@ -536,7 +543,7 @@ impl DocHook for RunHook {
                 .fetch_all(&mut **hc.tx)
                 .await?;
             for slip in corrected {
-                ledger::reverse(hc.tx, hc.ctx, "SalarySlip", slip, hc.ctx.today(), co.precision).await?;
+                ledger::reverse(hc, co.id, "SalarySlip", slip, format!("reverse:{slip}:run:{me}")).await?;
             }
         }
         let mut v = Doc::new();
@@ -560,7 +567,7 @@ impl DocHook for RunHook {
                     return Err(Error::invalid(nothing_due(hc, me).await?));
                 }
                 let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
-                let amount = amount_param(params, total, co.precision, &co.currency_code)?;
+                let amount = amount_param(params, total, co.precision)?;
                 if amount != total {
                     return Err(Error::field("amount", format!("a payroll bank entry pays what is due, {}: each salary in full", total.normalize())));
                 }
