@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.27.0
+
+- **The till's clock (HR-CLOCK-APP).** An app's check-in for the person at its screen finds their employee (`hr`
+  0.14.1): another app (POS's clock) calls `hr.employee_checkin.create` and never names an employee.
+
 ## 0.26.0
 
 Packages `hr` 0.14.0, `payroll` 0.9.0. New entities Benefit Plan, Benefit Enrolment (and their tables Eligible

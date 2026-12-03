@@ -346,6 +346,7 @@ Reports: 15 (see above; Training Compliance and Skills Matrix under Performance,
 | **Finance** | The company's bank account for the bank file | Finance installed, or give the account with the request |
 | **Banks** | ISO 20022 `pain.001.001.09` and CSV files | The company's bank account |
 | **Biometric and RFID devices** | They post check-ins by device id with an API key | A device or gateway that can call the endpoint |
+| **Clocks** | Edge punches, a clock calling in, and the till's clock through `hr.employee_checkin.create` (the person at the app's screen, never an employee the app names) | The app declares `uses: hr.employee_checkin.create "^0.14.1"` |
 | **Ferrum notifications, mail and documents** | Approvals, payslips and letters by email; document templates | Mail set up for the workspace |
 | **Ferrum deprovisioning** | A leaver's sign-in ends on the relieving date, their work moves to their manager | None |
 | **Studio** | Saved reports over slips drive payroll files | Studio and the example packs |

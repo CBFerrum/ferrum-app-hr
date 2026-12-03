@@ -1617,6 +1617,62 @@ fn self_checkin_finds_employee() {
     });
 }
 
+/// An app's `call_tx` context: the system with the app named and the person's address kept.
+fn by_app(me: &Ctx) -> Ctx {
+    let mut app = ferrum_domain::util::elevated(me);
+    app.app = Some("pos".into());
+    app
+}
+
+#[test]
+fn an_apps_check_in_finds_the_person_s_employee() {
+    run(async {
+        let t = T::new("hrca1").await;
+        let me = t.user("asha@hrca1.test", &["Employee"]).await;
+        let asha = t.employee("Asha", json!({"user": "asha@hrca1.test"})).await;
+        let made = t.ins(&by_app(&me), "EmployeeCheckin", json!({"log_type": "IN", "device_id": "Front till"})).await;
+        assert_eq!(made["employee"], asha["id"], "the person at the app's screen is the employee");
+        assert_eq!(made["device_id"], "Front till");
+    });
+}
+
+#[test]
+fn an_app_cannot_name_another_employee() {
+    run(async {
+        let t = T::new("hrca2").await;
+        let me = t.user("asha@hrca2.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrca2.test"})).await;
+        let ravi = t.employee("Ravi", json!({"attendance_device_id": "D-7"})).await;
+        let app = by_app(&me);
+        let words = "an app checks in the person at its screen: leave the employee empty";
+        refused(t.try_ins(&app, "EmployeeCheckin", json!({"log_type": "IN", "employee": ravi["id"]})).await, words);
+        refused(t.try_ins(&app, "EmployeeCheckin", json!({"log_type": "IN", "employee_device_id": "D-7"})).await, words);
+        assert!(checkins_of(&t, &ravi).await.is_empty(), "Ravi gets no check-in from Asha's screen");
+    });
+}
+
+#[test]
+fn an_apps_check_in_for_a_stranger_is_refused() {
+    run(async {
+        let t = T::new("hrca3").await;
+        let guest = t.user("guest@hrca3.test", &[]).await;
+        refused(t.try_ins(&by_app(&guest), "EmployeeCheckin", json!({"log_type": "IN"})).await, "you are not an employee of this workspace");
+    });
+}
+
+#[test]
+fn an_apps_check_in_keeps_the_seven_day_rule() {
+    run(async {
+        let t = T::new("hrca4").await;
+        let me = t.user("asha@hrca4.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrca4.test"})).await;
+        refused(
+            own_checkin(&t, &by_app(&me), chrono::Utc::now() - chrono::Duration::days(8)).await,
+            "Too old to record from a device: ask HR or file an attendance request",
+        );
+    });
+}
+
 #[test]
 fn edge_punch_once() {
     run(async {

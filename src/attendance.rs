@@ -505,11 +505,17 @@ impl ferrum_kernel::EventSink for EdgePunches {
 #[async_trait]
 impl DocHook for CheckinHook {
     /// Devices know employees by their attendance device id; a person checking in with neither (the browser, the
-    /// till's clock) is the employee who signs in with their address.
+    /// till's clock) is the employee who signs in with their address. An app's call (`call_tx`: the system with the
+    /// app named and the person's address kept) checks in the person at its screen, never another employee.
     async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
-        if id(doc, "employee").is_none() && s(doc, "employee_device_id").is_none() && !hc.ctx.is_system {
+        let by_app = hc.ctx.app.is_some();
+        if by_app && stored(hc, doc).await?.is_none() && (id(doc, "employee").is_some() || s(doc, "employee_device_id").is_some()) {
+            return Err(Error::field("employee", "an app checks in the person at its screen: leave the employee empty"));
+        }
+        if id(doc, "employee").is_none() && s(doc, "employee_device_id").is_none() && (!hc.ctx.is_system || by_app) {
             let me = hc.ctx.email.to_lowercase();
-            let found = find(hc.kernel, hc.ctx, hc.tx, "Employee", vec![Filter::eq("user", me)], None, 1).await?;
+            let reader = if by_app { sys(hc.ctx) } else { hc.ctx.clone() };
+            let found = find(hc.kernel, &reader, hc.tx, "Employee", vec![Filter::eq("user", me)], None, 1).await?;
             let e = found.first().ok_or_else(|| Error::field("employee", "you are not an employee of this workspace"))?;
             doc.insert("employee".into(), e.get("id").cloned().unwrap_or_default());
         }
