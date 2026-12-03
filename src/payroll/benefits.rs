@@ -31,14 +31,8 @@ pub(crate) struct PlanHook;
 #[async_trait]
 impl DocHook for PlanHook {
     async fn validate(&self, hc: &mut HookCtx<'_>, doc: &Doc) -> Result<()> {
+        // The components' types are the platform's to check (their `link_filters` are enforced on save).
         let mut errors = Vec::new();
-        for (field, kind) in [("deduction_component", "Deduction"), ("employer_component", "Employer Contribution")] {
-            if let Some(c) = lookup(hc, "SalaryComponent", id(doc, field)).await?
-                && s(&c, "component_type") != Some(kind)
-            {
-                errors.push(FieldError::new(field, format!("must be a component of type {kind}")));
-            }
-        }
         let mut seen = HashSet::new();
         for (i, r) in rows(doc, "eligible_types").iter().enumerate() {
             if !seen.insert(id(r, "employment_type")) {

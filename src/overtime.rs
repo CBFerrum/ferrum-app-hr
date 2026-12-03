@@ -22,7 +22,7 @@ fn pays(rule: &Doc) -> bool {
     s(rule, "compensation") == Some("Pay")
 }
 
-/// A rule that pays needs Payroll, and an earning to pay as.
+/// A rule that pays needs Payroll.
 struct RuleHook;
 
 #[async_trait]
@@ -31,13 +31,9 @@ impl DocHook for RuleHook {
         if !pays(doc) {
             return Ok(());
         }
+        // The earning's type is the platform's to check (the field's `link_filters` are enforced on save).
         if hc.ctx.schema.entity("AdditionalSalary").is_none() {
             return Err(Error::field("compensation", "overtime is paid through payroll: install Payroll first"));
-        }
-        if let Some(c) = crate::lookup(hc, "SalaryComponent", id(doc, "pay_salary_component")).await?
-            && s(&c, "component_type") != Some("Earning")
-        {
-            return Err(Error::field("pay_salary_component", "must be an earning"));
         }
         Ok(())
     }

@@ -5365,7 +5365,7 @@ async fn benefits_scenario() {
         v.extend(obj(extra));
         Value::Object(v)
     };
-    refused(t.try_ins(&p.hr, "BenefitPlan", plan("Wrong", json!({"deduction_component": er["id"]}))).await, "must be a component of type Deduction");
+    refused(t.try_ins(&p.hr, "BenefitPlan", plan("Wrong", json!({"deduction_component": er["id"]}))).await, "component_type must be \"Deduction\"");
     let health = t.ins(&p.hr, "BenefitPlan", plan("Health", json!({}))).await;
     let kid = |name: &str| json!({"dependant_name": name, "relationship": "Child"});
     let mine = |e: &Doc, number: &Value| {
@@ -5558,7 +5558,7 @@ async fn overtime_pay_scenario() {
         v.extend(obj(extra));
         Value::Object(v)
     };
-    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"pay_salary_component": ded["id"]}))).await, "must be an earning");
+    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"pay_salary_component": ded["id"]}))).await, "component_type must be \"Earning\"");
     refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"compensation": "Time Off"}))).await, "leave_type");
     t.ins(&t.admin, "OvertimeRule", rule(json!({}))).await;
     let worked = |e: &Doc, on: &str| {
