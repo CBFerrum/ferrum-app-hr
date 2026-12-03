@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// HR's connector packages with apps this suite does not load (each has its own suite).
-const ELSEWHERE: &[&str] = &["hr_sign"];
+const ELSEWHERE: &[&str] = &["hr_sign", "hr_forms"];
 
 fn obj(v: Value) -> Doc {
     v.as_object().cloned().unwrap()

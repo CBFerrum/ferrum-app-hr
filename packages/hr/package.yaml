@@ -72,7 +72,7 @@ modules:
     order: 70
     # The full and final statement comes with the connector to ERP (hr_erp); without it the item drops out.
     items: [Employee, EmployeeDocument, EmployeeLetter, EmployeeDocumentType, Department, Designation, Branch, EmployeeGrade, EmploymentType, EmployeeOnboarding, EmployeeSeparation, ChecklistTemplate, FullAndFinalStatement,
-            EmployeePromotion, EmployeeTransfer, report:employee_directory, report:headcount, report:employee_events, report:expiring_documents]
+            EmployeePromotion, EmployeeTransfer, EngagementCycle, report:employee_directory, report:headcount, report:employee_events, report:expiring_documents]
   - name: attendance
     label: Attendance & Leave
     icon: calendar

@@ -15,6 +15,10 @@
   `hr_sign` 0.1.0): Send for Signature on a submitted offer (the offer letter's PDF, to the applicant) and Send
   Documents for Signature on an onboarding (one PDF pack), once per request through `sign.sign_request.create`; a
   signed offer is accepted, and both keep the sealed PDF; declined, expired, voided or failed, the record says so.
+- **Engagement surveys (S11-C4).** New connector **HR and Forms** (`hr-forms` 0.1.0, package `hr_forms` 0.1.0) and
+  entity Engagement Cycle: Send the Survey invites every active employee of the company (or a department) once through
+  `forms.form.send_survey`, giving Forms an address and the department only; Results reads `forms.form.results` by
+  department, where a group under Forms' minimum is not shown; HR keeps how many were asked, never who.
 
 ## 0.26.0
 

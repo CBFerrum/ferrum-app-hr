@@ -1,0 +1,52 @@
+# One round of an anonymous engagement survey. "A cycle that was sent keeps its form and audience" is checked in
+# src/engagement.rs (a rule sees no stored record).
+- name: EngagementCycle
+  label: Engagement Cycle
+  kind: master
+  module: hr
+  title_field: cycle_name
+  company_scoped: true
+  description: "One round of an anonymous engagement survey: which form, who is asked (a company, or one department of it), how many were asked. It keeps no list of people and no answer."
+  agent: {money: false}
+  fields:
+    - {name: cycle_name, type: data, required: true, in_list: true}
+    - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
+    - {name: department, type: link, to: Department, description: "Only this department; empty: every active employee of the company"}
+    - {name: form, type: link, to: Form, required: true, description: "A published, anonymous form whose group fields include department"}
+    - {name: status, type: select, options: [Draft, Sent, Closed], default: Draft, read_only: true, in_list: true, in_filter: true}
+    - {name: invited, type: int, read_only: true, no_copy: true, in_list: true, description: "How many employees were asked"}
+    - {name: sent_on, type: datetime, read_only: true, no_copy: true}
+  actions:
+    - name: send
+      label: Send the Survey
+      permission: write
+      condition: "doc.status == 'Draft'"
+      confirm: "Mail this survey to every active employee of the audience? It is sent once."
+      params: []
+      contract:
+        effect: transactional_action
+        completion: "Every active employee of the audience with an e-mail address has one invitation in Forms (mail queued), the cycle is Sent with the number asked; HR keeps no list of who was asked"
+        returns: {type: object, properties: {invited: {type: integer}, already: {type: integer}, cooling: {type: integer}, without_address: {type: integer}}}
+        agent: {money: false, destructive: false, decides: true}
+    - name: results
+      label: Results
+      permission: read
+      read_only: true
+      condition: "doc.status != 'Draft'"
+      params:
+        - {name: department, type: link, to: Department, label: Department, description: "Only this group's answers; empty: everyone's"}
+      contract:
+        effect: query
+        completion: "Nothing changes; the numbers are Forms' own, and a group under the form's minimum is not shown"
+        returns: {type: object, properties: {responses: {type: ["integer", "null"]}, suppressed: {type: boolean}, questions: {type: array}}}
+    - name: close
+      label: Close
+      permission: write
+      condition: "doc.status == 'Sent'"
+      params: []
+      contract:
+        effect: transactional_action
+        completion: "The cycle is Closed; nothing is sent or deleted"
+        returns: {type: object, properties: {status: {type: string}}}
+        agent: {money: false, destructive: false, decides: false}
+  list: {columns: [cycle_name, company, department, status, invited], sort: created_at desc}

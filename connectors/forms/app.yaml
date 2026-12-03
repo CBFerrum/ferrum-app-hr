@@ -1,0 +1,16 @@
+# HR's connector with Forms: anonymous engagement surveys of the employees, read by department. Offered where both apps
+# are installed; ships with HR.
+id: hr-forms
+name: HR and Forms
+version: 0.1.0
+publisher: cbferrum
+summary: Send an anonymous engagement survey to every active employee and read its results by department
+categories: [hr]
+license: AGPL-3.0-only
+homepage: https://github.com/CBFerrum/ferrum-app-hr
+support: https://github.com/CBFerrum/ferrum-app-hr/issues
+runtime: native
+platform: ">=0.4.0, <0.5"
+requires: {hr: ">=0.27", forms: ">=0.9"}
+packages: [hr_forms]
+uninstall: ask

@@ -1,0 +1,19 @@
+package: hr_forms
+version: 0.1.0
+label: HR and Forms
+description: "Engagement surveys: a published anonymous form is sent to every active employee once, and its results are read by department, never by person."
+depends: [hr, forms]
+field_prefix: hrf_
+# What HR asks of Forms (src/engagement.rs): one invitation per cycle and employee, and the results by group.
+uses:
+  - {capability: forms.form.send_survey, version: "^0.2"}
+  - {capability: forms.form.results, version: "^0.2"}
+
+# EngagementCycle is in HR's own module (`hr`'s items; it drops out where this package is not installed).
+roles:
+  - name: HR Manager
+    permissions:
+      - {entity: EngagementCycle, read: true, write: true, create: true, delete: true}
+  - name: HR User
+    permissions:
+      - {entity: EngagementCycle, read: true}
