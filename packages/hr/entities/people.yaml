@@ -201,6 +201,7 @@
         - {name: completed_on, type: date, label: Completed On, description: "The workspace's day when empty; never a later day"}
         - {name: valid_until, type: date, label: Valid Until, description: "When empty: the day the program's validity ends, or for good when the program sets none"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {training_record: {type: string, format: uuid}, program: {type: string, format: uuid}, created: {type: boolean}}}
         completion: "The employee has one training record for this source, committed with this receipt; created is false when it already existed"

@@ -5,6 +5,7 @@
     - {name: employment_type, type: link, to: EmploymentType, required: true, in_list: true}
 
 - name: BenefitPlan
+  agent: {money: false, decides: false, sends: false}
   label: Benefit Plan
   kind: master
   module: payroll
@@ -47,6 +48,7 @@
     - {name: date_of_birth, type: date, in_list: true}
 
 - name: BenefitEnrolment
+  agent: {money: false, decides: true, sends: false}
   label: Benefit Enrolment
   kind: document
   internal: true
@@ -81,6 +83,7 @@
       condition: "doc.status == 'Active'"
       confirm: "End this enrolment? Its contributions stop with the last pay period already paid."
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string}, ended_on: {type: string, format: date}}}
         completion: "The enrolment is Ended and its contributions stop: one never paid is cancelled, one already paid ends with the last period paid"

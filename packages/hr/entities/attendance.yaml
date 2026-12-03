@@ -77,6 +77,7 @@
   list: {columns: [shift_name, start_time, end_time, enable_auto_attendance], sort: shift_name asc}
 
 - name: ShiftRoster
+  agent: {money: false, decides: false, sends: false}
   label: Shift Roster
   kind: master
   module: attendance
@@ -105,6 +106,7 @@
         - {name: to_date, type: date, label: To, description: "The roster's last day when empty"}
         - {name: employee, type: link, to: Employee, label: Only For, description: "One person of the roster; everyone in it when empty"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {created: {type: integer}, skipped: {type: integer}}}
         completion: "Each person of the roster without a shift assignment in those days has a draft one for the shift; people who already had one are skipped. Nothing counts for attendance until the roster is published"
@@ -113,6 +115,7 @@
       permission: write
       confirm: "Publish this roster? Its draft shifts start to count and each person is told."
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {published: {type: integer}, remaining: {type: integer}}}
         completion: "The draft shift assignments of the next people of the roster (about 500 assignments a call, whole people) are submitted and each of those people is sent the message hr.roster_published once; when remaining is 0 the roster is Published"
@@ -241,6 +244,7 @@
   list: {columns: [number, employee_name, reason, from_date, to_date, status], sort: from_date desc}
 
 - name: ShiftSwapRequest
+  agent: {money: false, decides: true, sends: false}
   label: Shift Swap Request
   kind: document
   module: attendance
@@ -272,13 +276,13 @@
       docstatus: [0]
       permission: read
       condition: "doc.colleague_response == 'Waiting'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's acceptance is recorded and the approver is told; no shift has changed yet"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's acceptance is recorded and the approver is told; no shift has changed yet"}
     - name: decline
       label: Decline the Swap
       docstatus: [0]
       permission: read
       condition: "doc.colleague_response == 'Waiting'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's refusal is recorded and the employee is told; the request can no longer be approved"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's refusal is recorded and the employee is told; the request can no longer be approved"}
   indexes: [[employee, swap_date], [with_employee, swap_date]]
   list: {columns: [number, employee_name, with_employee_name, swap_date, colleague_response, status], sort: swap_date desc}
 
@@ -442,6 +446,7 @@
   list: {columns: [employee_name, leave_type, transaction_type, leaves, from_date], sort: created_at desc}
 
 - name: OvertimeRule
+  agent: {money: false, decides: true, sends: false}
   label: Overtime Rule
   kind: master
   module: attendance
@@ -464,6 +469,7 @@
   list: {columns: [rule_name, day_kind, shift_type, leave_type, disabled], sort: rule_name asc}
 
 - name: OvertimeRequest
+  agent: {money: false, decides: true, sends: false}
   label: Overtime Request
   kind: document
   module: attendance
