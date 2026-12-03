@@ -8,6 +8,9 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// HR's connector packages with apps this suite does not load (each has its own suite).
+const ELSEWHERE: &[&str] = &["hr_sign"];
+
 fn obj(v: Value) -> Doc {
     v.as_object().cloned().unwrap()
 }
@@ -61,7 +64,7 @@ async fn scenario() {
     ferrum_kernel::vault::open(&db, opener(&url), false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-    packages.extend(ferrum_app_hr::packages().expect("app packages"));
+    packages.extend(ferrum_app_hr::packages().expect("app packages").into_iter().filter(|p| !ELSEWHERE.contains(&p.name())));
     let studio_pkgs = ferrum_studio::packages().expect("studio packages");
     packages.extend(studio_pkgs.clone());
     // install: a bad Studio item fails the catalog here, naming it.
@@ -69,7 +72,8 @@ async fn scenario() {
     let mut hooks = HookRegistry::default();
     ferrum_domain::register(&mut hooks);
     hooks.app("erp", &[], ferrum_app_erp::register);
-    let hr_packages: Vec<String> = ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    let hr_packages: Vec<String> =
+        ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|p| !ELSEWHERE.contains(&p.as_str())).collect();
     hooks.app("hr", &hr_packages, ferrum_app_hr::register);
     hooks.own("hr", &hr_packages);
     let studio: Vec<String> = studio_pkgs.iter().map(|p| p.name().to_string()).collect();

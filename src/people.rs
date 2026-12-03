@@ -382,6 +382,13 @@ fn task_done(a: &Doc) -> bool {
 
 #[async_trait]
 impl DocHook for ChecklistHook {
+    async fn action(&self, hc: &mut HookCtx<'_>, name: &str, doc: &Doc, params: &Value) -> Result<Option<Value>> {
+        match name {
+            "send_pack_for_signature" if crate::sign::installed(hc) => crate::sign::send_pack(hc, doc, params).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
     async fn before_validate(&self, hc: &mut HookCtx<'_>, doc: &mut Doc) -> Result<()> {
         let emp = stamp_company(hc, doc).await?;
         if let Some(emp) = &emp {

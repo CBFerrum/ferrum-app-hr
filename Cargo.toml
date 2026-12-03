@@ -25,6 +25,9 @@ uuid = { version = "1.10", features = ["v4", "v7", "serde"] }
 ferrum-app-erp = { git = "https://github.com/CBFerrum/ferrum-app-erp", branch = "main" }
 ferrum-apps = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
 ferrum-studio = { git = "https://github.com/CBFerrum/Ferrum", branch = "main" }
+# Its tests send an offer and an onboarding pack through Sign (the package hr_sign), with a PDF made here.
+ferrum-app-sign = { git = "https://github.com/CBFerrum/ferrum-app-sign", branch = "main" }
+lopdf = { version = "0.45", default-features = false }
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 [lints.clippy]

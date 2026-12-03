@@ -1,0 +1,55 @@
+package: hr_sign
+version: 0.1.0
+label: HR and Sign
+description: An offer letter and a new hire's document pack go for signature through Sign; a signed offer is accepted and both keep the sealed PDF.
+depends: [hr, sign]
+field_prefix: hrs_
+# Sign's operation for a request about a record (the record's own create: the PDF, its address, `send_on_create`), at the
+# package versions that take `source_sha256` and `send_on_create`.
+uses:
+  - {capability: sign.sign_request.create, version: ">=0.3.4, <1"}
+
+# Both actions are HR Managers' and HR Users' (checked in `src/sign.rs`: an action's `roles` go with `effects` only).
+overlays:
+  - entity: JobOffer
+    ops:
+      - {op: add_field, column: true, after: employee, field: {name: hrs_sign_request, type: link, to: SignRequest, label: Signature Request, read_only: true, no_copy: true}}
+      - {op: add_field, column: true, after: hrs_sign_request, field: {name: hrs_signature_status, type: select, options: [Out for Signature, Signed, Declined, Expired, Voided, Failed], label: Signature, read_only: true, no_copy: true, in_filter: true}}
+      - {op: add_field, column: true, after: hrs_signature_status, field: {name: hrs_signature_note, type: text, label: Signature Note, read_only: true, no_copy: true}}
+      - {op: add_field, column: true, after: hrs_signature_note, field: {name: hrs_signed_offer, type: attach, label: Signed Offer, read_only: true, no_copy: true}}
+      - op: add_action
+        action:
+          name: send_for_signature
+          label: Send for Signature
+          docstatus: [1]
+          permission: submit
+          condition: "doc.status == 'Awaiting Response' && (doc.hrs_signature_status == null || doc.hrs_signature_status == 'Declined' || doc.hrs_signature_status == 'Expired' || doc.hrs_signature_status == 'Voided' || doc.hrs_signature_status == 'Failed')"
+          confirm: "Send this offer to the applicant to sign? They are asked for a code sent to their e-mail address first."
+          params:
+            - {name: to, type: email, label: Send To, description: "Empty: the applicant's address"}
+          contract:
+            effect: transactional_action
+            completion: "A signature request for the offer letter's PDF exists in Sign and is sent to the address given or the applicant's own (within the minute), once per request: a repeat of the call answers repeated. When the applicant has signed, the offer is Accepted and keeps the sealed PDF; declined, expired, voided or failed, the offer says so and may be sent again"
+            returns: {type: object, properties: {sign_request: {type: string, format: uuid, "x-ferrum-link": SignRequest}, signature_status: {type: string}}}
+            agent: {money: false, destructive: false, decides: true}
+  - entity: EmployeeOnboarding
+    ops:
+      - {op: add_field, after: notes, field: {name: hrs_pack, type: attach, label: Documents to Sign, description: "One PDF holding everything the new hire signs before the first day (contract, policies, declarations)"}}
+      - {op: add_field, column: true, after: hrs_pack, field: {name: hrs_sign_request, type: link, to: SignRequest, label: Signature Request, read_only: true, no_copy: true}}
+      - {op: add_field, column: true, after: hrs_sign_request, field: {name: hrs_signature_status, type: select, options: [Out for Signature, Signed, Declined, Expired, Voided, Failed], label: Signature, read_only: true, no_copy: true, in_filter: true}}
+      - {op: add_field, column: true, after: hrs_signature_status, field: {name: hrs_signature_note, type: text, label: Signature Note, read_only: true, no_copy: true}}
+      - {op: add_field, column: true, after: hrs_signature_note, field: {name: hrs_signed_pack, type: attach, label: Signed Documents, read_only: true, no_copy: true}}
+      - op: add_action
+        action:
+          name: send_pack_for_signature
+          label: Send Documents for Signature
+          permission: write
+          condition: "doc.hrs_pack != null && (doc.hrs_signature_status == null || doc.hrs_signature_status == 'Declined' || doc.hrs_signature_status == 'Expired' || doc.hrs_signature_status == 'Voided' || doc.hrs_signature_status == 'Failed')"
+          confirm: "Send these documents to the new hire to sign?"
+          params:
+            - {name: to, type: email, label: Send To, description: "Empty: the offer's applicant address, else the applicant's, else the employee's personal e-mail"}
+          contract:
+            effect: transactional_action
+            completion: "One signature request for the pack exists in Sign and is sent to the address given or the new hire's own, once per request; signed, the onboarding keeps the sealed PDF"
+            returns: {type: object, properties: {sign_request: {type: string, format: uuid, "x-ferrum-link": SignRequest}, signature_status: {type: string}}}
+            agent: {money: false, destructive: false, decides: true}

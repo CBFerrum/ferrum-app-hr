@@ -417,10 +417,10 @@ impl DocHook for InterviewHook {
     }
 }
 
-struct OfferHook;
+pub(crate) struct OfferHook;
 
 impl OfferHook {
-    async fn decide(&self, hc: &mut HookCtx<'_>, doc: &Doc, status: &str) -> Result<Value> {
+    pub(crate) async fn decide(&self, hc: &mut HookCtx<'_>, doc: &Doc, status: &str) -> Result<Value> {
         let sctx = sys(hc.ctx);
         let me = id(doc, "id").ok_or_else(|| Error::internal("offer without id"))?;
         let mut v = Doc::new();
@@ -543,6 +543,7 @@ impl DocHook for OfferHook {
             "accept" => self.decide(hc, doc, "Accepted").await.map(Some),
             "reject" => self.decide(hc, doc, "Rejected").await.map(Some),
             "make_employee" => self.make_employee(hc, doc, params).await.map(Some),
+            "send_for_signature" if crate::sign::installed(hc) => crate::sign::send_offer(hc, doc, params).await.map(Some),
             _ => Ok(None),
         }
     }

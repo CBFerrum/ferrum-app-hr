@@ -24,6 +24,7 @@ mod people;
 mod reports;
 mod roster;
 mod settlement;
+mod sign;
 mod site;
 mod talent;
 
@@ -54,6 +55,9 @@ pub fn register(h: &mut HookRegistry) {
     talent::register(h);
     roster::register(h);
     h.add_event_sink(Arc::new(attendance::EdgePunches));
+    h.scoped(&[sign::PACKAGE.to_string()], |h| {
+        h.add_event_sink(Arc::new(sign::SignEvents));
+    });
     overtime::register(h);
     h.register("EmployeeDocument", Arc::new(documents::DocumentHook));
     payroll::register(h);
@@ -227,6 +231,9 @@ pub const MANIFEST: &str = include_str!("../app.yaml");
 /// The manifest of the connector app with ERP (`connectors/erp/app.yaml`). It ships with HR.
 pub const CONNECTOR_MANIFEST: &str = include_str!("../connectors/erp/app.yaml");
 
+/// The manifest of the connector app with Sign (`connectors/sign/app.yaml`): its package is `hr_sign`. It ships with HR.
+pub const SIGN_CONNECTOR_MANIFEST: &str = include_str!("../connectors/sign/app.yaml");
+
 /// This app's metadata packages, embedded at build time.
 pub fn packages() -> std::result::Result<Vec<ferrum_meta::Package>, ferrum_meta::MetaError> {
     ferrum_meta::catalog::load_embedded(EMBEDDED)
@@ -244,6 +251,7 @@ mod interface_tests {
         let ui = ferrum_apps::ui::prepare("hr", files).expect("ui/dist is an interface release");
         assert!(UI.iter().any(|(p, _)| *p == "index.html") && !UI.iter().any(|(p, _)| p.starts_with('.')), "{}", ui.digest);
         ferrum_apps::AppManifest::parse(CONNECTOR_MANIFEST).expect("connectors/erp/app.yaml");
+        ferrum_apps::AppManifest::parse(SIGN_CONNECTOR_MANIFEST).expect("connectors/sign/app.yaml");
     }
 
     #[test]

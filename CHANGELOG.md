@@ -11,6 +11,10 @@
 - **People dashboard (S8-A-HR).** `hr` 0.14.2 ships Studio items: headcount, joiners and leavers this month, leave days,
   joiners and leavers by month and people by department, with company and department filters, for HR Managers and HR
   Users; every figure is read with the viewer's own rights.
+- **Offer and onboarding documents for signature (S11-C3).** New connector **HR and Sign** (`hr-sign` 0.1.0, package
+  `hr_sign` 0.1.0): Send for Signature on a submitted offer (the offer letter's PDF, to the applicant) and Send
+  Documents for Signature on an onboarding (one PDF pack), once per request through `sign.sign_request.create`; a
+  signed offer is accepted, and both keep the sealed PDF; declined, expired, voided or failed, the record says so.
 
 ## 0.26.0
 

@@ -349,6 +349,7 @@ Reports: 15 (see above; Training Compliance and Skills Matrix under Performance,
 | **Clocks** | Edge punches, a clock calling in, and the till's clock through `hr.employee_checkin.create` (the person at the app's screen, never an employee the app names) | The app declares `uses: hr.employee_checkin.create "^0.14.1"` |
 | **Ferrum notifications, mail and documents** | Approvals, payslips and letters by email; document templates | Mail set up for the workspace |
 | **Ferrum deprovisioning** | A leaver's sign-in ends on the relieving date, their work moves to their manager | None |
+| **Sign** (connector `hr-sign`, package `hr_sign`) | An offer letter and a new hire's document pack go for signature; a signed offer is accepted and both keep the sealed PDF | Sign 0.6 or later |
 | **Studio** | Saved reports over slips drive payroll files; the **People** dashboard (headcount, joiners and leavers this month and by month, people by department, leave days), each figure read with the viewer's own rights | Studio and the example packs; the dashboard installs with Studio |
 | **MCP and REST** | AI agents and scripts under each person's permissions | An API key or sign-in |
 | **Country packs** | Statutory rules (contributions, taxes, returns) as formulas, tables and templates | Not shipped in this app |
@@ -376,7 +377,7 @@ People is compared with Workday HCM, SAP SuccessFactors, BambooHR, Rippling and 
 | Job board multiposting, resume parsing | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² | ❌ |
 | Interview scheduling with invites | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡² | 🟡¹ |
 | Onboarding and offboarding from templates | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Pre-boarding portal and e-signature | ❌ | ✅ | ✅ | ✅ | ✅ | 🟡¹ | 🟡¹ |
+| Pre-boarding portal and e-signature | 🟡¹⁴ | ✅ | ✅ | ✅ | ✅ | 🟡¹ | 🟡¹ |
 | Letters and certificates from templates | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡¹ |
 | Employee documents with expiry warnings | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡¹ |
 | Payroll in the same product | ✅ | ✅ | ✅ | 🟡³ | ✅ | 🟡⁴ | ✅ |
@@ -402,7 +403,7 @@ People is compared with Workday HCM, SAP SuccessFactors, BambooHR, Rippling and 
 | One data set with accounting, projects and helpdesk | ✅ | 🟡¹ | 🟡¹ | ➖ | 🟡¹ | 🟡¹ | ✅ |
 | No per-employee price | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | 🟡¹⁰ |
 
-<sub>¹ Present in some form or not confirmed; check the product, country and edition. ² Through a separate product from the same vendor. ³ BambooHR's payroll is for the United States. ⁴ A separate vendor product that works with the HR product. ⁵ No country's rules are built into this app: they are formulas, lookup tables and templates, and a country pack is data. A test compares the tax engine with a fixture of India's published new-regime figures for FY 2025-26; statutory returns and contribution files are not built. ⁶ A cycle started for everyone, a template of goals with weights, and stages (self, manager, sign-off); goals are not linked to Objectives. ⁷ Programs, events and records with validity; mandatory training with a compliance report and lapse warnings; skills with levels held and needed and a skills matrix. Ferrum's learning app records completed courses here through `hr.employee.record_training` once it uses it. ⁸ Promotions and transfers keep the previous values on the document; there is no "as of" date for the whole record. ⁹ Fifteen reports and the People dashboard (Studio): headcount, joiners, leavers, leave days, people by department. ¹⁰ Self-hosting is free; the vendor's cloud is priced per user. ¹² Overtime rules as records and approved overtime turned into time off of a leave type, with caps; or paid through payroll as an additional salary at an hourly rate the rule defines (base over hours in a period). ¹³ Plans per coverage period with eligibility, enrolment windows, dependants and contributions through payroll; a change is ending and enrolling again; no provider files or flexible benefits. ¹¹ A roster grid, publishing once, and same-day swaps with the colleague's consent and an approval; no open shifts or swaps across days.</sub>
+<sub>¹ Present in some form or not confirmed; check the product, country and edition. ² Through a separate product from the same vendor. ³ BambooHR's payroll is for the United States. ⁴ A separate vendor product that works with the HR product. ⁵ No country's rules are built into this app: they are formulas, lookup tables and templates, and a country pack is data. A test compares the tax engine with a fixture of India's published new-regime figures for FY 2025-26; statutory returns and contribution files are not built. ⁶ A cycle started for everyone, a template of goals with weights, and stages (self, manager, sign-off); goals are not linked to Objectives. ⁷ Programs, events and records with validity; mandatory training with a compliance report and lapse warnings; skills with levels held and needed and a skills matrix. Ferrum's learning app records completed courses here through `hr.employee.record_training` once it uses it. ⁸ Promotions and transfers keep the previous values on the document; there is no "as of" date for the whole record. ⁹ Fifteen reports and the People dashboard (Studio): headcount, joiners, leavers, leave days, people by department. ¹⁰ Self-hosting is free; the vendor's cloud is priced per user. ¹² Overtime rules as records and approved overtime turned into time off of a leave type, with caps; or paid through payroll as an additional salary at an hourly rate the rule defines (base over hours in a period). ¹³ Plans per coverage period with eligibility, enrolment windows, dependants and contributions through payroll; a change is ending and enrolling again; no provider files or flexible benefits. ¹⁴ E-signature through Sign (connector **HR and Sign**): the offer letter, and one PDF pack of a new hire's documents, signed with a code sent by e-mail; a signed offer is accepted. No pre-boarding portal yet. ¹¹ A roster grid, publishing once, and same-day swaps with the colleague's consent and an approval; no open shifts or swaps across days.</sub>
 
 ### 🏆 Where People stands out
 
@@ -421,7 +422,7 @@ People is compared with Workday HCM, SAP SuccessFactors, BambooHR, Rippling and 
 - **Recruiting reach**: job board multiposting, resume parsing, interview scheduling.
 - **Mobile apps, geofenced clock-in apps, vendor biometric integrations and rostering.**
 - **Effective-dated history** of every field, positions and job architecture.
-- **Pre-boarding and e-signature** of contracts and policies.
+- **Pre-boarding**: a portal where a new hire hands in documents before the first day.
 
 > [!NOTE]
 > Leader columns are from public product information as of November 2026 and may change. A 🟡 for a leader means the feature exists in some form or we could not confirm the details.

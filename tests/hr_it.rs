@@ -16,6 +16,9 @@ use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
+/// HR's connector packages with apps this suite does not load (each has its own suite).
+const ELSEWHERE: &[&str] = &["hr_sign"];
+
 const PW: &str = "Correct-Horse-9";
 
 static RT: LazyLock<tokio::runtime::Runtime> =
@@ -84,7 +87,7 @@ async fn boot(url: String, accounting: Option<&str>) -> Arc<Kernel> {
     ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
     let mut packages = ferrum_domain::packages().expect("platform packages");
     packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
-    packages.extend(ferrum_app_hr::packages().expect("app packages"));
+    packages.extend(ferrum_app_hr::packages().expect("app packages").into_iter().filter(|p| !ELSEWHERE.contains(&p.name())));
     if let Some(v) = accounting {
         packages.iter_mut().filter(|p| p.manifest.package == "accounting").for_each(|p| p.manifest.version = v.to_string());
     }
@@ -96,7 +99,8 @@ async fn boot(url: String, accounting: Option<&str>) -> Arc<Kernel> {
         ferrum_domain::reports::add_source(source);
     }
     // HR as the server registers it: its own vault handle, and its packages its own (their `uses` are HR's).
-    let hr_packages: Vec<String> = ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).collect();
+    let hr_packages: Vec<String> =
+        ferrum_app_hr::packages().unwrap().iter().map(|p| p.name().to_string()).filter(|p| !ELSEWHERE.contains(&p.as_str())).collect();
     hooks.app("hr", &hr_packages, ferrum_app_hr::register);
     hooks.own("hr", &hr_packages);
     for source in ferrum_app_hr::reports().into_iter().filter(|_| accounting.is_none()) {
