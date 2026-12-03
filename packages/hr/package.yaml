@@ -1,5 +1,5 @@
 package: hr
-version: 0.14.1
+version: 0.14.2
 label: Human Resources
 description: Employees and organization, holiday lists, shifts and attendance from check-ins, leave with an approval workflow and a leave ledger, recruitment, appraisals and the employee lifecycle.
 depends: [core]
@@ -787,3 +787,101 @@ documents:
           <p>Yours sincerely,</p>
           <div class="sign"><div class="line">Authorised signatory</div><div dir="auto">{{ co.company_name }}</div></div>
           </body></html>
+
+# The People dashboard (S8-A-HR), installed with Studio: headcount, joiners and leavers, people by department and leave
+# taken, with company and department filters. Every figure is read with the viewer's own rights; shared with HR.
+studio:
+  - entity: NumberCard
+    name: HR headcount
+    record:
+      module: hr
+      format: int
+      description: "Employees who are Active today"
+      spec: {entity: Employee, filters: [[status, "=", Active]], measures: [{fn: count}]}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: NumberCard
+    name: HR joiners this month
+    record:
+      module: hr
+      format: int
+      spec: {entity: Employee, measures: [{fn: count}],
+             date_range: {field: date_of_joining, from: start_of_month, to: end_of_month}, compare: previous_period}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: NumberCard
+    name: HR leavers this month
+    record:
+      module: hr
+      format: int
+      direction: Lower is better
+      spec: {entity: Employee, filters: [[status, "=", Left]], measures: [{fn: count}],
+             date_range: {field: relieving_date, from: start_of_month, to: end_of_month}, compare: previous_period}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: NumberCard
+    name: HR leave days this month
+    record:
+      module: hr
+      format: decimal
+      precision: 1
+      description: "Days of approved leave starting in the month"
+      spec: {entity: LeaveApplication, filters: [[status, "=", Approved], [docstatus, "=", 1]],
+             measures: [{fn: sum, field: total_leave_days}],
+             date_range: {field: from_date, from: start_of_month, to: end_of_month}}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: DashboardChart
+    name: HR joiners by month
+    record:
+      module: hr
+      chart_type: bar
+      source: query
+      spec: {entity: Employee, measures: [{fn: count}],
+             time_series: {field: date_of_joining, bucket: month, from: start_of_month-11m, to: today, fill_zero: true}}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: DashboardChart
+    name: HR leavers by month
+    record:
+      module: hr
+      chart_type: bar
+      source: query
+      spec: {entity: Employee, filters: [[status, "=", Left]], measures: [{fn: count}],
+             time_series: {field: relieving_date, bucket: month, from: start_of_month-11m, to: today, fill_zero: true}}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: DashboardChart
+    name: HR people by department
+    record:
+      module: hr
+      chart_type: donut
+      source: query
+      spec: {entity: Employee, filters: [[status, "=", Active]], group_by: [{field: department}], measures: [{fn: count}]}
+      accepts: {department: department, company: company}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]
+  - entity: Dashboard
+    name: People
+    record:
+      module: hr
+      refresh_interval: 300
+      filters:
+        - {name: company, label: Company, type: link, to: Company}
+        - {name: department, label: Department, type: link, to: Department}
+      layout:
+        - {i: headcount, x: 0, y: 0, w: 3, h: 2, type: card, card: HR headcount}
+        - {i: joiners, x: 3, y: 0, w: 3, h: 2, type: card, card: HR joiners this month}
+        - {i: leavers, x: 6, y: 0, w: 3, h: 2, type: card, card: HR leavers this month}
+        - {i: leave, x: 9, y: 0, w: 3, h: 2, type: card, card: HR leave days this month}
+        - {i: joined, x: 0, y: 2, w: 6, h: 4, type: chart, chart: HR joiners by month}
+        - {i: left, x: 6, y: 2, w: 6, h: 4, type: chart, chart: HR leavers by month}
+        - {i: departments, x: 0, y: 6, w: 12, h: 4, type: chart, chart: HR people by department}
+      sharing: roles
+      roles: [{role: HR Manager}, {role: HR User}]

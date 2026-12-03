@@ -8,6 +8,9 @@
   `accounting.company.post_entry` (merged and rounded by ERP) and reverse with `accounting.company.reverse_entries`
   (each reversal dated like its original), once per key; ERP's crate is a dev-dependency only. `hr_erp` 0.5.2 and
   `payroll_erp` 0.6.3 declare both uses; the connector `hr-erp` 0.6.0 needs HR 0.27 and ERP 0.44.
+- **People dashboard (S8-A-HR).** `hr` 0.14.2 ships Studio items: headcount, joiners and leavers this month, leave days,
+  joiners and leavers by month and people by department, with company and department filters, for HR Managers and HR
+  Users; every figure is read with the viewer's own rights.
 
 ## 0.26.0
 
