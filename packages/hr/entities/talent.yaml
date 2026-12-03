@@ -259,6 +259,7 @@
         - {name: appraisal_template, type: link, to: AppraisalTemplate, label: Template, description: "Its goals are copied into each appraisal made; appraisals start without goals when empty"}
         - {name: department, type: link, to: Department, label: Department, description: "Only its employees; everyone in the cycle's company when empty"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string}, created: {type: integer}, skipped: {type: integer}, remaining: {type: integer}}}
         completion: "The cycle is In Progress and each active employee it covers has one appraisal in it at Self Review, up to 500 a call; remaining says how many are still to be made with Create Appraisals"
@@ -270,6 +271,7 @@
         - {name: appraisal_template, type: link, to: AppraisalTemplate, label: Template, description: "Its goals are copied into each appraisal made; appraisals start without goals when empty"}
         - {name: department, type: link, to: Department, label: Department, description: "Only its employees; everyone in the cycle's company when empty"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {created: {type: integer}, skipped: {type: integer}, remaining: {type: integer}}}
         completion: "Each active employee the cycle covers who had no appraisal in it has one at Self Review, up to 500 a call"
@@ -279,6 +281,7 @@
       condition: "doc.status == 'In Progress'"
       confirm: "Close this cycle? Appraisals in it can no longer be changed."
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         returns: {type: object, properties: {status: {type: string}}}
         completion: "The cycle is Completed; it is refused while an appraisal in it is not signed off"
@@ -354,14 +357,14 @@
       docstatus: [0]
       permission: write
       condition: "doc.stage == 'Self Review'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {stage: {type: string}, message: {type: string}}}, completion: "Every goal has a self score and the appraisal is at Manager Review; the manager is told (the HR managers when nobody reviews it)"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {stage: {type: string}, message: {type: string}}}, completion: "Every goal has a self score and the appraisal is at Manager Review; the manager is told (the HR managers when nobody reviews it)"}
     - name: complete_manager_review
       label: Send for Sign-off
       docstatus: [0]
       permission: write
       # An appraisal made before stages has none and waits for the manager, as the upgrade's backfill records.
       condition: "doc.stage == null || doc.stage == 'Manager Review'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {stage: {type: string}}}, completion: "Every goal has a manager score and the appraisal is at Sign-off; the HR managers are told"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {stage: {type: string}}}, completion: "Every goal has a manager score and the appraisal is at Sign-off; the HR managers are told"}
     # For other apps (Objectives' Add to Review), processes and agents, through the platform's gate: not a button
     # (src/talent.rs, `set_goal`). HR, or an app's declared use.
     - name: set_goal
@@ -376,6 +379,7 @@
         - {name: note, type: text, label: Note, description: "Its standing in words (progress, a score)"}
         - {name: weightage, label: Weightage (%), description: "A decimal from 0 to 100; a new goal gets 0 when empty, and an existing one keeps its own. The goals' weightages must still total 100"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {goal: {type: string}, created: {type: boolean}}}
         completion: "The appraisal has exactly one goal for this reference, with this title and note, committed with this receipt"
@@ -386,7 +390,7 @@
       condition: "doc.stage == null || doc.stage == 'Manager Review' || doc.stage == 'Sign-off'"
       params:
         - {name: note, type: text, label: Why, required: true}
-      contract: {effect: transactional_action, returns: {type: object, properties: {stage: {type: string}}}, completion: "The appraisal is one stage back and whoever holds that stage is told why"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {stage: {type: string}}}, completion: "The appraisal is one stage back and whoever holds that stage is told why"}
   list: {columns: [number, employee_name, appraisal_cycle, stage, final_score], sort: created_at desc}
 
 - name: TrainingRequirement
@@ -466,6 +470,7 @@
   list: {columns: [employee, program_name, completed_on, valid_until], sort: completed_on desc}
 
 - name: Skill
+  agent: {money: false, decides: false, sends: false}
   label: Skill
   kind: master
   module: performance

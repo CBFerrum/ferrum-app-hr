@@ -31,6 +31,7 @@ pub(crate) const OWNED: &[&str] = &[
     "SalarySlip",
     "LeaveEncashment",
     "EmployeeTaxExemptionDeclaration",
+    "BenefitEnrolment",
 ];
 
 /// Entities about one employee whose `employee_user` follows the employee's sign-in, whose own checks say who

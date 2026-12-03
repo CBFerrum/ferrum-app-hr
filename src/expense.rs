@@ -146,6 +146,28 @@ impl DocHook for ClaimHook {
             set(doc, "cost_center", co.account("default_cost_center").map(|c| json!(c.to_string())).unwrap_or_default());
         }
         let p = co.precision;
+        // What a person typed is checked to the currency's precision here, where it was typed, never rounded away.
+        let mut errors = Vec::new();
+        let mut finer = |r: &Doc, table: &str, i: usize, f: &str| {
+            if let Some(m) = finer_than(d(r, f), p, &co.currency_code) {
+                errors.push(FieldError::new(f, m).in_row(table, i));
+            }
+        };
+        for (i, r) in rows(doc, "expenses").iter().enumerate() {
+            finer(r, "expenses", i, "amount");
+            finer(r, "expenses", i, "sanctioned_amount");
+        }
+        for (i, t) in rows(doc, "taxes").iter().enumerate() {
+            if d(t, "rate") <= Decimal::ZERO {
+                finer(t, "taxes", i, "tax_amount");
+            }
+        }
+        for (i, a) in rows(doc, "advances").iter().enumerate() {
+            finer(a, "advances", i, "allocated_amount");
+        }
+        if !errors.is_empty() {
+            return Err(Error::Validation(errors));
+        }
         // A sanction that followed the claimed amount keeps following it until someone sets it.
         let old: HashMap<String, Doc> = match stored(hc, doc).await? {
             Some(o) => rows(&o, "expenses").into_iter().filter_map(|r| s(&r, "id").map(|i| (i.to_string(), r.clone()))).collect(),
@@ -365,9 +387,10 @@ impl DocHook for ClaimHook {
             }
             "make_payment_entry" => {
                 let outstanding = d(doc, "outstanding_amount");
-                let amount = amount_param(params, outstanding)?;
-                let payable = id(doc, "payable_account").ok_or_else(|| Error::field("payable_account", "is required"))?;
                 let cid = id(doc, "company").unwrap_or_default();
+                let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
+                let amount = amount_param(params, outstanding, co.precision, &co.currency_code)?;
+                let payable = id(doc, "payable_account").ok_or_else(|| Error::field("payable_account", "is required"))?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark =
                     format!("Reimbursement of expense claim {} to {}", s(doc, "number").unwrap_or_default(), s(doc, "employee_name").unwrap_or_default());
@@ -390,6 +413,9 @@ impl DocHook for AdvanceHook {
         let Some(cid) = id(doc, "company") else { return Ok(()) };
         let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
         set(doc, "currency", co.currency_id.to_string());
+        if let Some(m) = finer_than(d(doc, "advance_amount"), co.precision, &co.currency_code) {
+            return Err(Error::field("advance_amount", m));
+        }
         if id(doc, "advance_account").is_none() || crate::self_service(hc.ctx, "EmployeeAdvance") {
             let acc = company_account(hc, cid, "hr_employee_advance_account", "employee advance account").await?;
             set(doc, "advance_account", acc.to_string());
@@ -433,15 +459,19 @@ impl DocHook for AdvanceHook {
         let account = id(doc, "advance_account").ok_or_else(|| Error::field("advance_account", "is required"))?;
         let cid = id(doc, "company").unwrap_or_default();
         let (number, who) = (s(doc, "number").unwrap_or_default().to_string(), s(doc, "employee_name").unwrap_or_default().to_string());
+        if !matches!(name, "make_payment_entry" | "make_return_entry") {
+            return Ok(None);
+        }
+        let co = company(hc.kernel, hc.ctx, hc.tx, cid).await?;
         match name {
             "make_payment_entry" => {
-                let amount = amount_param(params, d(doc, "advance_amount") - d(doc, "paid_amount"))?;
+                let amount = amount_param(params, d(doc, "advance_amount") - d(doc, "paid_amount"), co.precision, &co.currency_code)?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark = format!("Payment of employee advance {number} to {who}");
                 payment_entry(hc, doc, "Employee Advance", &[(account, amount), (bank, -amount)], params, remark).await.map(Some)
             }
             "make_return_entry" => {
-                let amount = amount_param(params, unsettled(doc))?;
+                let amount = amount_param(params, unsettled(doc), co.precision, &co.currency_code)?;
                 let bank = bank_param(hc, params, cid, None).await?;
                 let remark = format!("Return of unused employee advance {number} by {who}");
                 payment_entry(hc, doc, "Employee Advance Return", &[(bank, amount), (account, -amount)], params, remark).await.map(Some)
@@ -453,12 +483,20 @@ impl DocHook for AdvanceHook {
 
 // ───────────────────────────── payment entries ─────────────────────────────
 
-/// The `amount` parameter (default: everything open), refused above what is open.
-pub(crate) fn amount_param(params: &Value, open: Decimal) -> Result<Decimal> {
+/// Why `v` cannot be an amount of a currency with `places` decimals (`code`): it has more.
+pub(crate) fn finer_than(v: Decimal, places: u32, code: &str) -> Option<String> {
+    (v.normalize().scale() > places).then(|| format!("{} has more decimals than {code} has ({places})", v.normalize()))
+}
+
+/// The `amount` parameter (default: everything open), refused above what is open or finer than the company's currency.
+pub(crate) fn amount_param(params: &Value, open: Decimal, places: u32, code: &str) -> Result<Decimal> {
     let amount = match params.get("amount") {
         None | Some(Value::Null) => open,
         Some(v) => ferrum_kernel::value::parse_decimal(v).map_err(|m| Error::field("amount", m))?,
     };
+    if let Some(m) = finer_than(amount, places, code) {
+        return Err(Error::field("amount", m));
+    }
     if open <= Decimal::ZERO {
         return Err(Error::invalid("nothing is left to pay"));
     }
@@ -686,8 +724,11 @@ mod tests {
         assert_eq!(advance_status(&adv(1000, 0, 1000)), "Returned");
         assert_eq!(advance_status(&adv(1000, 600, 400)), "Partly Claimed and Returned");
         assert_eq!(unsettled(&adv(1000, 600, 300)), Decimal::from(100));
-        assert!(amount_param(&json!({}), Decimal::ZERO).is_err());
-        assert_eq!(amount_param(&json!({}), Decimal::from(5)).unwrap(), Decimal::from(5));
-        assert!(amount_param(&json!({"amount": "6"}), Decimal::from(5)).is_err());
+        assert!(amount_param(&json!({}), Decimal::ZERO, 2, "INR").is_err());
+        assert_eq!(amount_param(&json!({}), Decimal::from(5), 2, "INR").unwrap(), Decimal::from(5));
+        assert!(amount_param(&json!({"amount": "6"}), Decimal::from(5), 2, "INR").is_err());
+        assert_eq!(amount_param(&json!({"amount": "4.50"}), Decimal::from(5), 2, "INR").unwrap(), Decimal::new(45, 1));
+        assert!(amount_param(&json!({"amount": "4.005"}), Decimal::from(5), 2, "INR").is_err(), "finer than the currency");
+        assert!(amount_param(&json!({"amount": "4.5"}), Decimal::from(5), 0, "JPY").is_err(), "a currency of whole units");
     }
 }

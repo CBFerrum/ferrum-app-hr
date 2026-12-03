@@ -559,7 +559,8 @@ impl DocHook for RunHook {
                 if total <= Decimal::ZERO {
                     return Err(Error::invalid(nothing_due(hc, me).await?));
                 }
-                let amount = amount_param(params, total)?;
+                let co = company(hc.kernel, hc.ctx, hc.tx, id(doc, "company").unwrap_or_default()).await?;
+                let amount = amount_param(params, total, co.precision, &co.currency_code)?;
                 if amount != total {
                     return Err(Error::field("amount", format!("a payroll bank entry pays what is due, {}: each salary in full", total.normalize())));
                 }

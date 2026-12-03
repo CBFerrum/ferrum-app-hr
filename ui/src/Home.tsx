@@ -5,48 +5,108 @@
 // requests wait for them.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { api, errorMessage, formatDateTime, todayIso, t, isolate } from "@ferrum/client";
+import { api, ApiError, cacheName, errorMessage, formatDateTime, offlineEnv, outbox, todayIso, t, isolate } from "@ferrum/client";
 import { Button, FormSkeleton, ListSkeleton, Spinner, StatePanel, StatusBadge, toast, useLiveEntity, useShellTitle } from "@ferrum/kit";
 import { useMe } from "@ferrum/records";
 import type { Holiday } from "./calendar";
 import { f, rows, title, useCanRead } from "./data";
 import { addDays, span } from "./dates";
 import { Failed, Nav, useInbox } from "./Nav";
-import { days, nextLogType, type Checkin, type Employee } from "./people";
+import { checkinStep, days, nextLogType, type Checkin, type Employee, type Position } from "./people";
 import { type BalanceRow, comingUp, meter, requests, type Time, when } from "./space";
 
 const Month = lazy(() => import("./Month").then((m) => ({ default: m.Month })));
 const Pay = lazy(() => import("./Pay").then((m) => ({ default: m.Pay })));
 const Fix = lazy(() => import("./Fix").then((m) => ({ default: m.Fix })));
 
-/** The signed-in person's employee record, if there is one. */
+/** What the server sent last of `name`, kept on this device under the workspace's offline lease (nothing when it forbids). */
+function remember<T>(name: string, value: T): T {
+  const key = cacheName(offlineEnv(), "hr", name);
+  try {
+    if (key) localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // A device that keeps nothing still shows what the server sends.
+  }
+  return value;
+}
+
+/** The kept copy, when the server cannot be reached; the error otherwise. */
+function recall<T>(name: string, err: unknown): T {
+  const key = cacheName(offlineEnv(), "hr", name);
+  const offline = !(err instanceof ApiError) || err.status === 0;
+  try {
+    const kept = offline && key ? localStorage.getItem(key) : null;
+    if (kept !== null) return JSON.parse(kept) as T;
+  } catch {
+    // Unreadable: the error stands.
+  }
+  throw err;
+}
+
+/** The signed-in person's employee record, if there is one; the kept one without a connection. */
 function useMine(email: string | undefined) {
   return useQuery({
     queryKey: ["people", "me", email],
     enabled: !!email,
     queryFn: ({ signal }) =>
-      rows<Employee>("Employee", { filters: f([["user", "=", email]]), limit: 1, fields: "employee_name,department,designation,date_of_joining,user" }, signal).then((r) => r.rows[0] ?? null),
+      rows<Employee>("Employee", { filters: f([["user", "=", email]]), limit: 1, fields: "employee_name,department,designation,date_of_joining,user" }, signal)
+        .then((r) => remember("me", r.rows[0] ?? null))
+        .catch((e) => recall<Employee | null>("me", e)),
   });
 }
 
+/** Where the device is now, if it says within ten seconds; nothing when it cannot or the person declined. */
+function position(): Promise<Position | null> {
+  if (typeof navigator === "undefined" || !navigator.geolocation) return Promise.resolve(null);
+  return new Promise((done) =>
+    navigator.geolocation.getCurrentPosition(
+      (p) => done({ latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy }),
+      () => done(null),
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 },
+    ),
+  );
+}
+
+/** Checking in and out, with or without a connection: each check-in is kept on the device with the time it was made and
+ *  the position taken then, and sent when the server can be reached (the server keeps it within seven days). */
 function CheckIn({ employee }: { employee: Employee }) {
   const qc = useQueryClient();
   const today = todayIso();
+  const box = useMemo(() => outbox("hr"), []);
+  const waiting = useQuery({ queryKey: ["people", "checkin-waiting"], queryFn: () => box.list().then((l) => l.length) });
+  useEffect(() => box.watch(), [box]);
   const last = useQuery({
     queryKey: ["people", "checkin", employee.id],
-    queryFn: ({ signal }) => rows<Checkin>("EmployeeCheckin", { filters: f([["employee", "=", employee.id]]), sort: "log_time desc", limit: 1, fields: "log_type,log_time" }, signal).then((r) => r.rows[0]),
+    queryFn: ({ signal }) =>
+      rows<Checkin>("EmployeeCheckin", { filters: f([["employee", "=", employee.id]]), sort: "log_time desc", limit: 1, fields: "log_type,log_time" }, signal)
+        .then((r) => remember("last-checkin", r.rows[0] ?? null))
+        .catch((e) => recall<Checkin | null>("last-checkin", e)),
   });
   const [busy, setBusy] = useState(false);
   if (last.isLoading) return <Spinner small label={t("Loading your check-in")} />;
-  const next = nextLogType(last.data, today);
+  const next = nextLogType(last.data ?? undefined, today);
+  const done = next === "IN" ? t("Checked in") : t("Checked out");
   const record = async () => {
     setBusy(true);
     try {
-      await api.post("/api/v1/EmployeeCheckin", { employee: employee.id, log_type: next }, { idempotencyKey: crypto.randomUUID() });
-      toast(next === "IN" ? t("Checked in") : t("Checked out"));
+      const at = new Date().toISOString();
+      const step = checkinStep(employee.id, next, at, await position());
+      if (!(await box.hold({ ...step, label: next === "IN" ? t("Check in") : t("Check out") }))) {
+        // A device that cannot keep it sends it now, or says why not.
+        await api.post(step.request.path, step.request.body, { idempotencyKey: crypto.randomUUID() });
+        toast(done);
+      } else {
+        const sent = await box.send();
+        const refused = sent.refused.find((r) => r.step.at === at);
+        if (refused) toast(refused.reason, "error");
+        else if (sent.sent.some((x) => x.at === at)) toast(done);
+        else toast(t("Kept on this device: it is sent when you are back online"));
+      }
+      remember("last-checkin", { log_type: next, log_time: at });
       await qc.invalidateQueries({ queryKey: ["people", "checkin", employee.id] });
+      await qc.invalidateQueries({ queryKey: ["people", "checkin-waiting"] });
     } catch (err) {
       toast(errorMessage(err), "error");
     } finally {
@@ -63,6 +123,7 @@ function CheckIn({ employee }: { employee: Employee }) {
           {last.data.log_type === "IN" ? t("Last in {at}", { at: formatDateTime(last.data.log_time) }) : t("Last out {at}", { at: formatDateTime(last.data.log_time) })}
         </span>
       )}
+      {!!waiting.data && <span className="faint">{t("{n} waiting to be sent", { n: waiting.data })}</span>}
     </div>
   );
 }

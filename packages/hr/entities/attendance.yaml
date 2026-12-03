@@ -27,6 +27,7 @@
       permission: write
       params:
         - {name: weekday, type: select, options: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday], label: Weekday, description: "The list's weekly off when empty"}
+        - {name: weekdays, type: list, of: select, options: [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday], max_items: 7, label: Weekdays, description: "Several weekdays at once, beside the one above"}
       contract:
         effect: transactional_action
         completion: "Every date of the weekday inside the list's range is on the list as a weekly off"
@@ -76,6 +77,7 @@
   list: {columns: [shift_name, start_time, end_time, enable_auto_attendance], sort: shift_name asc}
 
 - name: ShiftRoster
+  agent: {money: false, decides: false, sends: false}
   label: Shift Roster
   kind: master
   module: attendance
@@ -104,6 +106,7 @@
         - {name: to_date, type: date, label: To, description: "The roster's last day when empty"}
         - {name: employee, type: link, to: Employee, label: Only For, description: "One person of the roster; everyone in it when empty"}
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {created: {type: integer}, skipped: {type: integer}}}
         completion: "Each person of the roster without a shift assignment in those days has a draft one for the shift; people who already had one are skipped. Nothing counts for attendance until the roster is published"
@@ -112,6 +115,7 @@
       permission: write
       confirm: "Publish this roster? Its draft shifts start to count and each person is told."
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         returns: {type: object, properties: {published: {type: integer}, remaining: {type: integer}}}
         completion: "The draft shift assignments of the next people of the roster (about 500 assignments a call, whole people) are submitted and each of those people is sent the message hr.roster_published once; when remaining is 0 the roster is Published"
@@ -157,6 +161,7 @@
     - {name: log_type, type: select, options: [IN, OUT], in_list: true, in_filter: true}
     - {name: log_time, type: datetime, required: true, default_expr: now, in_list: true}
     - {name: device_id, type: data, label: Device / Location, in_list: true}
+    - {name: sent_late_minutes, type: int, read_only: true, no_copy: true, label: Sent Late (Minutes), description: "Minutes between the check-in and its arrival at the server: one made without a connection"}
     - {name: skip_auto_attendance, type: check}
     - {name: shift, type: link, to: ShiftType, read_only: true}
     - {name: attendance, type: link, to: Attendance, read_only: true, on_delete: set_null}
@@ -239,6 +244,7 @@
   list: {columns: [number, employee_name, reason, from_date, to_date, status], sort: from_date desc}
 
 - name: ShiftSwapRequest
+  agent: {money: false, decides: true, sends: false}
   label: Shift Swap Request
   kind: document
   module: attendance
@@ -270,13 +276,13 @@
       docstatus: [0]
       permission: read
       condition: "doc.colleague_response == 'Waiting'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's acceptance is recorded and the approver is told; no shift has changed yet"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's acceptance is recorded and the approver is told; no shift has changed yet"}
     - name: decline
       label: Decline the Swap
       docstatus: [0]
       permission: read
       condition: "doc.colleague_response == 'Waiting'"
-      contract: {effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's refusal is recorded and the employee is told; the request can no longer be approved"}
+      contract: {agent: {money: false, destructive: false, decides: true}, effect: transactional_action, returns: {type: object, properties: {colleague_response: {type: string}}}, completion: "The colleague's refusal is recorded and the employee is told; the request can no longer be approved"}
   indexes: [[employee, swap_date], [with_employee, swap_date]]
   list: {columns: [number, employee_name, with_employee_name, swap_date, colleague_response, status], sort: swap_date desc}
 
@@ -333,6 +339,7 @@
         - {name: to_date, type: date, label: To, required: true}
         - {name: company, type: link, to: Company, label: Company, description: "Its active employees are allocated; your default company when empty"}
         - {name: carry_forward, type: select, options: ["No", "Yes"], label: Carry Forward, description: "Add what each employee's last allocation of the type has left"}
+        - {name: employees, type: list, of: link, to: Employee, label: Employees, description: "Only these employees, instead of the company's active ones"}
       contract:
         effect: transactional_action
         completion: "A submitted leave allocation exists for each active employee of the company and each line granted at once; employees who already had one are skipped"
@@ -439,28 +446,30 @@
   list: {columns: [employee_name, leave_type, transaction_type, leaves, from_date], sort: created_at desc}
 
 - name: OvertimeRule
+  agent: {money: false, decides: true, sends: false}
   label: Overtime Rule
   kind: master
   module: attendance
   title_field: rule_name
   company_scoped: true
-  description: "What overtime counts and what it earns: on a working day the hours worked beyond the shift (after a grace), on a holiday or weekly off the hours between the first and last check-in; each hour earns time off of the leave type it names."
+  description: "What overtime counts and what it earns: on a working day the hours worked beyond the shift (after a grace), on a holiday or weekly off the hours between the first and last check-in; each hour earns time off of the leave type it names, or pay through payroll where Payroll is installed."
   fields:
     - {name: rule_name, type: data, required: true, unique: true, in_list: true}
     - {name: company, type: link, to: Company, required: true, default_expr: "user.default_company", in_filter: true}
     - {name: shift_type, type: link, to: ShiftType, in_list: true, description: "Only for this shift; any shift when empty. A rule naming the shift is chosen over one naming none"}
     - {name: day_kind, type: select, options: [Working Day, Holiday or Weekly Off], required: true, default: Working Day, in_list: true}
     - {name: grace_minutes, type: int, min: 0, default: 0, label: Grace (Minutes), description: "Minutes past the shift's length that do not count (working days)"}
-    - {name: compensation, type: select, options: [Time Off], required: true, default: Time Off, description: "Pay through payroll is a later release"}
-    - {name: leave_type, type: link, to: LeaveType, required: true, label: Time Off As, description: "The leave type the hours become"}
+    - {name: compensation, type: select, options: [Time Off, Pay], required: true, default: Time Off, description: "Pay: an additional salary in the first pay period not yet paid (Payroll)"}
+    - {name: leave_type, type: link, to: LeaveType, required_if: "doc.compensation == 'Time Off'", visible_if: "doc.compensation == 'Time Off'", label: Time Off As, description: "The leave type the hours become"}
     - {name: hours_per_day, type: decimal, min: "0.5", default: 8, required: true, label: Hours per Leave Day}
-    - {name: multiplier, type: decimal, min: "1", default: 1, required: true, description: "Leave hours earned per overtime hour"}
+    - {name: multiplier, type: decimal, min: "1", default: 1, required: true, description: "Leave hours, or paid hours, earned per overtime hour"}
     - {name: valid_for_days, type: int, min: 1, default: 90, required: true, label: Valid for (Days), description: "How long a new allocation made by a credit lasts"}
     - {name: max_hours_per_month, type: decimal, min: "0", label: Most Hours a Month, description: "Asked and approved together, per employee and calendar month; no cap when empty"}
     - {name: disabled, type: check, in_filter: true}
   list: {columns: [rule_name, day_kind, shift_type, leave_type, disabled], sort: rule_name asc}
 
 - name: OvertimeRequest
+  agent: {money: false, decides: true, sends: false}
   label: Overtime Request
   kind: document
   module: attendance

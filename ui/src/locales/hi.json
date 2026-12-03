@@ -253,5 +253,7 @@
   "what you invest or spend that lowers the tax on your pay": "आप जो निवेश या खर्च करते हैं जिससे आपके वेतन पर कर घटता है",
   "Serving notice until {date}": "{date} तक नोटिस अवधि में",
   "today": "आज",
-  "yesterday": "कल"
+  "yesterday": "कल",
+  "Kept on this device: it is sent when you are back online": "इस डिवाइस पर रखा गया: कनेक्शन लौटने पर भेजा जाएगा",
+  "{n} waiting to be sent": "{n} भेजे जाने की प्रतीक्षा में"
 }

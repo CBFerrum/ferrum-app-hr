@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setTimeZone } from "@ferrum/client";
-import { anniversaries, covers, days, inDaysLabel, nextLogType } from "./people";
+import { anniversaries, checkinStep, covers, days, inDaysLabel, nextLogType } from "./people";
 
 describe("People's home", () => {
   it("knows who is away on a day", () => {
@@ -16,6 +16,18 @@ describe("People's home", () => {
     expect(nextLogType({ log_type: "IN", log_time: now.toISOString() }, today)).toBe("OUT");
     expect(nextLogType({ log_type: "OUT", log_time: now.toISOString() }, today)).toBe("IN");
     expect(nextLogType({ log_type: "IN", log_time: new Date(2026, 9, 31, 18).toISOString() }, today)).toBe("IN");
+  });
+
+  it("keeps a check-in with the time it was made and the position taken then", () => {
+    const at = "2026-12-02T03:30:00.000Z";
+    const step = checkinStep("e1", "IN", at, { latitude: 12.97161234, longitude: 77.5946, accuracy: 14.6 });
+    expect(step.request).toEqual({
+      method: "POST",
+      path: "/api/v1/EmployeeCheckin",
+      body: { employee: "e1", log_type: "IN", log_time: at, device_mark: "ferrum-app", latitude: "12.971612", longitude: "77.594600", accuracy: "15" },
+    });
+    expect(step.group).toBe(`checkin.${at}`);
+    expect(checkinStep("e1", "OUT", at, null).request.body).toEqual({ employee: "e1", log_type: "OUT", log_time: at, device_mark: "ferrum-app" });
   });
 
   it("takes a check-in's day on the workspace's clock, not the browser's", () => {

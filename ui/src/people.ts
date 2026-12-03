@@ -44,6 +44,25 @@ export function nextLogType(last: Checkin | undefined, today: string): "IN" | "O
   return toZonedInput(last.log_time).slice(0, 10) === today ? "OUT" : "IN";
 }
 
+/** Where the device was when the person checked in (the browser's position), if it could say. */
+export interface Position {
+  latitude: number;
+  longitude: number;
+  accuracy: number;
+}
+
+/** A check-in made now on this device, as the outbox keeps it until the server has it (S13-A2): the time it was made, the
+ *  position taken then. Each is its own group, so one the server refuses (too old) holds back no later one. */
+export function checkinStep(employee: string, logType: "IN" | "OUT", at: string, pos: Position | null) {
+  const body: Record<string, unknown> = { employee, log_type: logType, log_time: at, device_mark: "ferrum-app" };
+  if (pos) {
+    body.latitude = pos.latitude.toFixed(6);
+    body.longitude = pos.longitude.toFixed(6);
+    body.accuracy = String(Math.round(pos.accuracy));
+  }
+  return { group: `checkin.${at}`, at, request: { method: "POST" as const, path: "/api/v1/EmployeeCheckin", body } };
+}
+
 export interface Anniversary {
   employee: Employee;
   /** The day it falls on, YYYY-MM-DD. */

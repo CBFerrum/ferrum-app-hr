@@ -46,8 +46,19 @@ async fn kernel() -> Arc<Kernel> {
     KERNEL
         .get_or_init(|| async {
             let url = std::env::var("FERRUM_HR_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_hr_test".into());
-            let db = Db::connect(DbConfig { url, max_connections: 24, ..Default::default() }).await.expect("connect");
-            sqlx::raw_sql("drop schema if exists public cascade; create schema public;").execute(&db.pool).await.expect("reset");
+            let db = Db::connect(DbConfig { url: url.clone(), max_connections: 24, ..Default::default() }).await.expect("connect");
+            sqlx::raw_sql("drop schema if exists public cascade; drop schema if exists vault cascade; create schema public;")
+                .execute(&db.pool)
+                .await
+                .expect("reset");
+            // The vault, open: a connection's secrets (the clock's token) are kept there.
+            let opener = ferrum_kernel::vault::Opener {
+                database_url: url.clone(),
+                file: "/nonexistent/root.key".into(),
+                kdf: ferrum_kernel::vault::Kdf { m_kib: 64, t: 1, p: 1 },
+                ..Default::default()
+            };
+            ferrum_kernel::vault::open(&db, opener, false).await.expect("the vault");
             let mut packages = ferrum_domain::packages().expect("platform packages");
             packages.extend(ferrum_app_erp::packages().expect("ERP's packages"));
             packages.extend(ferrum_app_hr::packages().expect("app packages"));
@@ -111,7 +122,7 @@ fn payroll_run() {
 }
 
 /// Every action of the four packages, as the capability id the gate lists it under.
-const CONTRACT_IDS: [&str; 55] = [
+const CONTRACT_IDS: [&str; 56] = [
     "hr.shift_roster.fill",
     "hr.shift_roster.publish",
     "hr.shift_swap_request.accept",
@@ -167,6 +178,7 @@ const CONTRACT_IDS: [&str; 55] = [
     "payroll_erp.payroll_entry.record_payment_elsewhere",
     "payroll_erp.payroll_entry.undo_payment_elsewhere",
     "payroll_erp.payroll_entry.bank_file",
+    "payroll.benefit_enrolment.end",
 ];
 
 /// Actions that only read, offered to other apps.
@@ -1560,6 +1572,213 @@ fn one_request_per_person_and_day() {
     });
 }
 
+// ───────────── clocks: the person's own check-in, Edge punches, a clock that calls in (S14-13) ─────────────
+
+async fn checkins_of(t: &T, emp: &Doc) -> Vec<Doc> {
+    t.list(&t.admin, "EmployeeCheckin", json!({"employee": emp["id"]})).await
+}
+
+/// An Edge fact `attendance.punch` as the operations ledger enqueues it, handled by the event sinks.
+async fn edge_punch(t: &T, user: &str, at: &str) {
+    let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+    let fact = Uuid::now_v7();
+    let payload = json!({"fact": fact, "site": null, "kind": "edge.event", "at": at, "actor": null,
+        "body": {"device": Uuid::now_v7(), "name": "attendance.punch", "value": {"user": user, "at": at, "kind": "IN"}}});
+    ferrum_kernel::outbox::enqueue(&mut tx, t.tenant, "ops.fact.edge.event", None, Some(fact), payload).await.unwrap();
+    tx.commit().await.unwrap();
+    // Other scenarios' events share the outbox: dispatch until this tenant's own are processed, not on a count.
+    for _ in 0..600 {
+        t.k.dispatch_outbox_once().await.unwrap();
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let waiting: i64 = sqlx::query_scalar("select count(*) from outbox where tenant_id = $1 and topic = 'ops.fact.edge.event' and processed_at is null")
+            .bind(t.tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if waiting == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the punch was never handled");
+}
+
+#[test]
+fn self_checkin_finds_employee() {
+    run(async {
+        let t = T::new("hrck1").await;
+        let me = t.user("asha@hrck1.test", &["Employee"]).await;
+        let asha = t.employee("Asha", json!({"user": "asha@hrck1.test"})).await;
+        let made = t.ins(&me, "EmployeeCheckin", json!({"log_type": "IN"})).await;
+        assert_eq!(made["employee"], asha["id"], "the signed-in person's employee");
+        let stranger = t.user("guest@hrck1.test", &["Employee"]).await;
+        refused(t.try_ins(&stranger, "EmployeeCheckin", json!({"log_type": "IN"})).await, "you are not an employee of this workspace");
+    });
+}
+
+#[test]
+fn edge_punch_once() {
+    run(async {
+        let t = T::new("hrck2").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-7"})).await;
+        edge_punch(&t, "D-7", "2026-11-10T03:30:00Z").await;
+        edge_punch(&t, "D-7", "2026-11-10T03:30:00Z").await;
+        let got = checkins_of(&t, &asha).await;
+        assert_eq!(got.len(), 1, "one check-in for one punch sent twice: {got:?}");
+    });
+}
+
+#[test]
+fn edge_punch_unknown_user_recorded_failed() {
+    run(async {
+        let t = T::new("hrck3").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-7"})).await;
+        edge_punch(&t, "NOBODY", "2026-11-10T03:30:00Z").await;
+        assert!(checkins_of(&t, &asha).await.is_empty());
+        let mut tx = t.k.db.tenant_tx(t.tenant).await.unwrap();
+        let waiting: i64 = sqlx::query_scalar("select count(*) from outbox where tenant_id = $1 and topic = 'ops.fact.edge.event' and processed_at is null")
+            .bind(t.tenant)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(waiting, 0, "dropped with a log line, not retried");
+    });
+}
+
+#[test]
+fn inbound_clock_maps_punch() {
+    run(async {
+        let t = T::new("hrck4").await;
+        let asha = t.employee("Asha", json!({"attendance_device_id": "D-9"})).await;
+        let described = ferrum_app_hr::packages()
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| serde_json::to_value(&p.manifest).ok())
+            .flat_map(|m| m["connections"].as_array().cloned().unwrap_or_default())
+            .find(|c| c["name"] == "hr_attendance_device")
+            .expect("the package offers the clock");
+        let input: ferrum_kernel::connections::ConnectionInput = serde_json::from_value(json!({"name": "hr_attendance_device", "label": "Clock",
+            "description": described["description"], "secrets": {"token": "clock-Token-77"}, "enabled": true}))
+        .unwrap();
+        let id = t.k.save_connection_def(&t.admin, None, &input).await.expect("taken up");
+        let headers = std::collections::BTreeMap::from([("authorization".to_string(), "clock-Token-77".to_string())]);
+        let body = r#"{"punches": [{"user": "D-9", "time": "2026-11-10T09:00:00+05:30", "kind": "IN", "device": "front door"}]}"#;
+        t.k.connection_inbound(id, &headers, &std::collections::BTreeMap::new(), body.as_bytes()).await.expect("accepted");
+        // Only this workspace's queued jobs are made due, and only those not held by another run (never every workspace's).
+        let drain = || async {
+            for _ in 0..5 {
+                let mut tx = t.k.db.system_tx().await.unwrap();
+                sqlx::query("update job set run_at = now() where tenant_id = $1 and id in (select id from job where tenant_id = $1 and status = 'queued' for update skip locked)")
+                    .bind(t.tenant)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                while t.k.run_jobs_once(4).await.unwrap() > 0 {}
+            }
+        };
+        drain().await;
+        let got = checkins_of(&t, &asha).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let one = t.get("EmployeeCheckin", uid(&got[0])).await;
+        assert_eq!((one["log_type"].clone(), one["device_id"].clone()), (json!("IN"), json!("front door")));
+        assert!(
+            t.k.connection_inbound(id, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new(), body.as_bytes()).await.is_err(),
+            "no token, refused"
+        );
+    });
+}
+
+// ───────────── checking in without a connection (S13-A2, server half) ─────────────
+
+async fn own_checkin(t: &T, me: &Ctx, at: chrono::DateTime<chrono::Utc>) -> ferrum_kernel::Result<Doc> {
+    t.try_ins(me, "EmployeeCheckin", json!({"log_type": "IN", "log_time": at.to_rfc3339()})).await
+}
+
+#[test]
+fn an_own_check_in_ahead_of_the_clock_is_refused() {
+    run(async {
+        let t = T::new("hrof1").await;
+        let me = t.user("asha@hrof1.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof1.test"})).await;
+        refused(own_checkin(&t, &me, chrono::Utc::now() + chrono::Duration::minutes(20)).await, "ahead of the server's clock");
+    });
+}
+
+#[test]
+fn an_own_check_in_older_than_7_days_is_refused() {
+    run(async {
+        let t = T::new("hrof2").await;
+        let me = t.user("asha@hrof2.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof2.test"})).await;
+        refused(own_checkin(&t, &me, chrono::Utc::now() - chrono::Duration::days(8)).await, "Too old to record from a device");
+    });
+}
+
+#[test]
+fn hr_may_record_any_time() {
+    run(async {
+        let t = T::new("hrof3").await;
+        let hr = t.user("hr@hrof3.test", &["HR Manager"]).await;
+        let asha = t.employee("Asha", json!({})).await;
+        let old = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+        let made = t.ins(&hr, "EmployeeCheckin", json!({"employee": asha["id"], "log_type": "IN", "log_time": old})).await;
+        assert!(made["sent_late_minutes"].is_null());
+    });
+}
+
+#[test]
+fn a_late_check_in_records_its_minutes() {
+    run(async {
+        let t = T::new("hrof4").await;
+        let me = t.user("asha@hrof4.test", &["Employee"]).await;
+        t.employee("Asha", json!({"user": "asha@hrof4.test"})).await;
+        let late = own_checkin(&t, &me, chrono::Utc::now() - chrono::Duration::minutes(45)).await.expect("recorded");
+        let minutes = late["sent_late_minutes"].as_i64().expect("minutes");
+        assert!((44..=46).contains(&minutes), "{minutes}");
+        let now = own_checkin(&t, &me, chrono::Utc::now()).await.expect("recorded");
+        assert!(now["sent_late_minutes"].is_null(), "on time");
+    });
+}
+
+#[test]
+fn the_place_is_judged_by_the_position_taken() {
+    run(async {
+        let t = T::new("hrof5").await;
+        let me = t.user("asha@hrof5.test", &["Employee"]).await;
+        let office = t
+            .ins(
+                &t.admin,
+                "Branch",
+                json!({"branch_name": "Office", "latitude": "12.9716", "longitude": "77.5946", "radius": 200, "check_in_place_rule": "Warn"}),
+            )
+            .await;
+        t.employee("Asha", json!({"user": "asha@hrof5.test", "branch": office["id"]})).await;
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
+        let inside =
+            t.ins(&me, "EmployeeCheckin", json!({"log_type": "IN", "log_time": at, "latitude": "12.9717", "longitude": "77.5947", "accuracy": "10"})).await;
+        assert_eq!(
+            (inside["place_check"].clone(), inside["sent_late_minutes"].as_i64().is_some()),
+            (json!("Inside"), true),
+            "sent late, judged where it was made"
+        );
+    });
+}
+
+#[test]
+fn a_repeat_is_one_check_in() {
+    run(async {
+        let t = T::new("hrof6").await;
+        let me = t.user("asha@hrof6.test", &["Employee"]).await;
+        let asha = t.employee("Asha", json!({"user": "asha@hrof6.test"})).await;
+        let at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        own_checkin(&t, &me, at).await.expect("first");
+        assert!(matches!(own_checkin(&t, &me, at).await, Err(Error::Conflict(_))), "the same moment again is the same check-in");
+        assert_eq!(t.list(&t.admin, "EmployeeCheckin", json!({"employee": asha["id"]})).await.len(), 1);
+    });
+}
+
 async fn opening(t: &T, closes_on: chrono::NaiveDate) -> Doc {
     let eng = t.ins(&t.admin, "Designation", json!({"designation_name": format!("Engineer {closes_on}")})).await;
     t.ins(&t.admin, "JobOpening", json!({"job_title": "Backend Engineer", "company": t.c(), "designation": eng["id"], "closes_on": closes_on.to_string()}))
@@ -1694,6 +1913,77 @@ fn the_people_directory_operation_shows_members_the_directory_and_addresses_only
     });
 }
 
+/// hr-amount-precision: an amount a person types on a claim, an advance or a payment is refused where it is typed when
+/// it is finer than the company's currency (INR, two decimals), not by the journal later on a field they never named.
+#[test]
+fn amounts_finer_than_the_currency_are_refused_where_they_are_typed() {
+    run(async {
+        let t = T::new("hrprec").await;
+        let hr = t.user("hr@hrprec.test", &["HR Manager"]).await;
+        let me = t.user("me@hrprec.test", &["Employee"]).await;
+        let e = t.employee("Eli", json!({"user": "me@hrprec.test"})).await;
+        let food = t.one("ExpenseClaimType", json!({"expense_type": "Food"})).await;
+        let line = |amount: &str| json!({"expense_date": "2026-10-20", "expense_type": food["id"], "amount": amount});
+        let claim = |extra: Value| {
+            let mut v = obj(json!({"employee": e["id"], "posting_date": "2026-10-20", "expenses": [line("300")]}));
+            v.extend(obj(extra));
+            Value::Object(v)
+        };
+        for (extra, field) in [
+            (json!({"expenses": [line("100.005")]}), "amount"),
+            (
+                json!({"expenses": [{"expense_date": "2026-10-20", "expense_type": food["id"], "amount": "300", "sanctioned_amount": "250.505"}]}),
+                "sanctioned_amount",
+            ),
+            (json!({"taxes": [{"account_head": t.account("Input Tax").await, "description": "GST", "tax_amount": "1.234"}]}), "tax_amount"),
+        ] {
+            let got = t.try_ins(&me, "ExpenseClaim", claim(extra.clone())).await;
+            refused(got, field);
+            let again = t.try_ins(&me, "ExpenseClaim", claim(extra)).await.map_err(|e| describe(&e)).unwrap_err();
+            assert!(again.contains("more decimals than INR has (2)"), "{field}: {again}");
+        }
+        let ok = t.ins(&me, "ExpenseClaim", claim(json!({"expenses": [line("100.50")]}))).await;
+        assert_eq!(dec(&ok["total_claimed_amount"]), n("100.50"), "at the precision, taken as typed");
+
+        refused(
+            t.try_ins(&me, "EmployeeAdvance", json!({"employee": e["id"], "purpose": "Visit", "advance_amount": "5000.001"})).await,
+            "more decimals than INR has (2)",
+        );
+        let adv = t.ins(&me, "EmployeeAdvance", json!({"employee": e["id"], "purpose": "Visit", "advance_amount": "5000"})).await;
+        let adv = t.submit(&hr, "EmployeeAdvance", uid(&adv)).await;
+        refused(t.k.run_action(&hr, "EmployeeAdvance", uid(&adv), "make_payment_entry", json!({"amount": "10.005"})).await, "more decimals than INR has (2)");
+        let pay = t.act(&hr, "EmployeeAdvance", uid(&adv), "make_payment_entry", json!({"amount": "10.50"})).await;
+        assert_eq!(pay["docstatus"], json!(0), "an amount at the precision makes the draft");
+    });
+}
+
+/// declare-lists: a list parameter as declared reaches the handler; an item of another kind, a list too long or a
+/// single value where a list is declared is refused before it.
+#[test]
+fn list_parameters_reach_their_handlers_as_declared() {
+    run(async {
+        let t = T::new("hrlists").await;
+        let hr = t.user("hr@hrlists.test", &["HR Manager", "HR User"]).await;
+        let a = t.employee("Ana", json!({})).await;
+        t.employee("Bo", json!({})).await;
+        let list = t.ins(&t.admin.clone(), "HolidayList", json!({"holiday_list_name": "Lists", "from_date": "2026-01-01", "to_date": "2026-01-31"})).await;
+        let after = t.act(&t.admin.clone(), "HolidayList", uid(&list), "add_weekly_offs", json!({"weekdays": ["Sunday"]})).await;
+        assert_eq!(after["total_holidays"], json!(4), "the four Sundays of January 2026");
+        for bad in [json!({"weekdays": ["Funday"]}), json!({"weekdays": "Sunday"}), json!({"weekdays": vec!["Sunday"; 8]})] {
+            let got = t.k.run_action(&t.admin, "HolidayList", uid(&list), "add_weekly_offs", bad.clone()).await;
+            refused(got, "weekdays");
+        }
+        let leave = t.one("LeaveType", json!({"leave_type_name": "Casual Leave"})).await;
+        let policy =
+            t.ins(&hr, "LeavePolicy", json!({"title": "Lists", "leave_policy_details": [{"leave_type": leave["id"], "annual_allocation": "12"}]})).await;
+        let only = json!({"from_date": "2026-01-01", "to_date": "2026-12-31", "employees": [a["id"]]});
+        let done = t.act(&hr, "LeavePolicy", uid(&policy), "assign_allocations", only).await;
+        assert_eq!(done["created"], json!(1), "only the employee listed: {done}");
+        let wrong = json!({"from_date": "2026-01-01", "to_date": "2026-12-31", "employees": ["not an id"]});
+        refused(t.k.run_action(&hr, "LeavePolicy", uid(&policy), "assign_allocations", wrong).await, "employees");
+    });
+}
+
 #[test]
 fn recruitment_lifecycle_and_appraisal() {
     run(talent_scenario());
@@ -1742,6 +2032,16 @@ fn carried_salary_paid_once_when_recorded_paid_elsewhere_meanwhile() {
 #[test]
 fn salary_arrears() {
     run(arrears_scenario());
+}
+
+#[test]
+fn benefits() {
+    run(benefits_scenario());
+}
+
+#[test]
+fn overtime_paid_through_payroll() {
+    run(overtime_pay_scenario());
 }
 
 #[test]
@@ -2696,7 +2996,9 @@ async fn attendance_scenario() {
         .await;
     refused(t.try_ins(&device, "EmployeeCheckin", json!({"employee_device_id": "ZZ", "log_time": "2026-09-01T09:05:00+05:30"})).await, "no employee");
     let punch = |emp: &Doc, ty: &str, at: &str| json!({"employee": emp["id"], "log_type": ty, "log_time": at});
-    let a_out = t.ins(&alice, "EmployeeCheckin", punch(&a, "OUT", "2026-09-01T18:02:00+05:30")).await;
+    // S13-A2 (the lead, 2 Dec): "the seven-day check-in rule applies to every caller, screens and the API alike (one path
+    // for people and agents)": a September punch is HR's to record now, no longer Alice's own.
+    let a_out = t.ins(&hr, "EmployeeCheckin", punch(&a, "OUT", "2026-09-01T18:02:00+05:30")).await;
     forbidden(t.try_ins(&alice, "EmployeeCheckin", punch(&b, "IN", "2026-09-01T09:00:00+05:30")).await);
     for p in [
         punch(&a, "IN", "2026-09-02T09:00:00+05:30"),
@@ -3444,9 +3746,11 @@ async fn retire_scenario() {
     };
     for (entity, action, names) in [
         ("JobOffer", "make_employee", &["date_of_joining", "user"][..]),
-        ("LeavePolicy", "assign_allocations", &["from_date", "to_date", "company", "carry_forward"]),
+        // declare-lists (queue/hr.md, 20 Nov): "declare every list and row parameter BEFORE the platform starts refusing
+        // undeclared ones": the employees and weekdays lists these handlers read are declared beside the others.
+        ("LeavePolicy", "assign_allocations", &["from_date", "to_date", "company", "carry_forward", "employees"]),
         ("LeavePolicy", "accrue", &["on"]),
-        ("HolidayList", "add_weekly_offs", &["weekday"]),
+        ("HolidayList", "add_weekly_offs", &["weekday", "weekdays"]),
         ("ShiftType", "mark_attendance", &["up_to"]),
         ("ExpenseClaim", "make_payment_entry", &["amount", "bank_account", "posting_date", "submit"]),
         ("EmployeeAdvance", "make_payment_entry", &["amount", "bank_account", "posting_date", "submit"]),
@@ -5039,6 +5343,294 @@ async fn repeats_scenario() {
     assert_eq!(total, n("6000"));
 }
 
+/// hr-8: benefit plans and enrolments. The numbers are the packet's tests (packets/hr-8/BRIEF.md §12).
+async fn benefits_scenario() {
+    let p = P::new("hrben").await;
+    let t = &p.t;
+    let me = t.user("asha@hrben.test", &["Employee"]).await;
+    let him = t.user("ravi@hrben.test", &["Employee"]).await;
+    let nia_u = t.user("nia@hrben.test", &["Employee"]).await;
+    let (asha, ravi) = (p.hire("Asha", "100000").await, p.hire("Ravi", "100000").await);
+    for (e, u) in [(&asha, "asha@hrben.test"), (&ravi, "ravi@hrben.test")] {
+        t.k.update(&t.admin, "Employee", uid(e), obj(json!({"user": u})), None).await.expect("sign-in");
+    }
+    let owed = t.ins(&t.admin, "Account", json!({"account_name": "Health Plan Payable", "company": t.c(), "root_type": "Liability"})).await;
+    let comp = |name: &str, abbr: &str, kind: &str| json!({"component_name": name, "abbr": abbr, "component_type": kind, "depends_on_payment_days": false, "accounts": [{"company": t.c(), "account": owed["id"]}]});
+    let ded = t.ins(&p.pm, "SalaryComponent", comp("Health plan", "HP", "Deduction")).await;
+    let er = t.ins(&p.pm, "SalaryComponent", comp("Health plan (employer)", "HPE", "Employer Contribution")).await;
+    let plan = |name: &str, extra: Value| {
+        let mut v = obj(json!({"plan_name": name, "company": t.c(), "plan_type": "Health", "coverage_from": "2026-09-01", "coverage_to": "2027-08-31",
+                               "employee_contribution": "500", "deduction_component": ded["id"], "employer_contribution": "1500", "employer_component": er["id"],
+                               "covers_dependants": true, "max_dependants": 3, "dependant_contribution": "200"}));
+        v.extend(obj(extra));
+        Value::Object(v)
+    };
+    refused(t.try_ins(&p.hr, "BenefitPlan", plan("Wrong", json!({"deduction_component": er["id"]}))).await, "component_type must be \"Deduction\"");
+    let health = t.ins(&p.hr, "BenefitPlan", plan("Health", json!({}))).await;
+    let kid = |name: &str| json!({"dependant_name": name, "relationship": "Child"});
+    let mine = |e: &Doc, number: &Value| {
+        let (t, e, number) = (t, e["id"].clone(), number.clone());
+        async move {
+            let mut out = Vec::new();
+            for a in t.list(&t.admin, "AdditionalSalary", json!({"employee": e})).await {
+                let a = t.get("AdditionalSalary", uid(&a)).await;
+                if a["ref_docname"] == number {
+                    out.push(a);
+                }
+            }
+            out
+        }
+    };
+
+    // 14. Dependants only where the plan covers them, and at most its number.
+    let life = t
+        .ins(
+            &p.hr,
+            "BenefitPlan",
+            plan(
+                "Life",
+                json!({"plan_type": "Life", "covers_dependants": false, "employee_contribution": "100", "employer_contribution": "0",
+                                                               "employer_component": null, "dependant_contribution": "0", "max_dependants": null}),
+            ),
+        )
+        .await;
+    refused(
+        t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": life["id"], "dependants": [kid("Mira")]})).await,
+        "does not cover dependants",
+    );
+    let four = json!([kid("A"), kid("B"), kid("C"), kid("D")]);
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"], "dependants": four})).await, "at most 3");
+
+    // 1. Asha enrols with two dependants: 500 + 2 × 200 from her, 1,500 from the employer, each one repeating additional salary.
+    let en = t
+        .ins(
+            &p.hr,
+            "BenefitEnrolment",
+            json!({"employee": asha["id"], "plan": health["id"], "coverage_from": "2026-09-01", "dependants": [kid("Mira"), {"dependant_name": "Raj", "relationship": "Spouse or Partner"}]}),
+        )
+        .await;
+    assert_eq!((dec(&en["employee_contribution"]), dec(&en["employer_contribution"]), en["status"].clone()), (n("900"), n("1500"), json!("Draft")));
+    // 5. One draft or active enrolment per plan.
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await, "already has a draft for this plan");
+    t.submit(&p.hr, "BenefitEnrolment", uid(&en)).await;
+    let en = t.get("BenefitEnrolment", uid(&en)).await;
+    assert_eq!(en["status"], json!("Active"));
+    let made = mine(&asha, &en["number"]).await;
+    assert_eq!(made.len(), 2, "exactly two additional salaries for her enrolment");
+    for (link, comp, amount) in [("deduction", &ded, "900"), ("employer_share", &er, "1500")] {
+        let a = made.iter().find(|a| a["id"] == en[link]).unwrap_or_else(|| panic!("{link} linked"));
+        assert_eq!(
+            (a["salary_component"].clone(), dec(&a["amount"]), a["recurring"].clone(), a["to_date"].clone(), a["docstatus"].clone()),
+            (comp["id"].clone(), n(amount), json!(true), json!("2027-08-31"), json!(1)),
+            "{link}"
+        );
+    }
+    refused(t.try_ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await, "is already enrolled in this plan");
+    // 12. The plan's terms are fixed under a live enrolment; its description is not.
+    refused(t.k.update(&p.hr, "BenefitPlan", uid(&health), obj(json!({"employee_contribution": "600"})), None).await, "make a new plan for new terms");
+    t.k.update(&p.hr, "BenefitPlan", uid(&health), obj(json!({"description": "Family cover"})), None).await.expect("words may change");
+
+    // 2. September's slip carries both: the deduction lowers net pay by 900, the employer's share does not touch it.
+    p.run("2026-09-01", "2026-09-30", true).await;
+    let (a_sep, r_sep) = (p.slip(&asha, "2026-09-01").await, p.slip(&ravi, "2026-09-01").await);
+    assert_eq!((amount_of(&a_sep, "deductions", "HP"), amount_of(&a_sep, "employer_contributions", "HPE")), (n("900"), n("1500")));
+    assert_eq!(dec(&r_sep["net_pay"]) - dec(&a_sep["net_pay"]), n("900"), "same pay otherwise");
+
+    // 11. Paid once, it can only be ended.
+    refused(t.k.cancel(&p.hr, "BenefitEnrolment", uid(&en), None).await, "end the enrolment instead");
+
+    // 3. Ravi enrolled from 15 September after September was paid: from the first day not yet paid.
+    let r_en = t.ins_submit(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": health["id"], "coverage_from": "2026-09-15"})).await;
+    let r_en = t.get("BenefitEnrolment", uid(&r_en)).await;
+    let r_made = mine(&ravi, &r_en["number"]).await;
+    assert_eq!(r_made.len(), 2);
+    assert!(r_made.iter().all(|a| a["payroll_date"] == json!("2026-10-01")), "{r_made:?}");
+
+    // 9. Neither of them may end or cancel; 10. ended before any slip took it, both records are cancelled.
+    forbidden(t.k.run_action(&him, "BenefitEnrolment", uid(&r_en), "end", json!({})).await);
+    forbidden(t.k.cancel(&him, "BenefitEnrolment", uid(&r_en), None).await);
+    let ended = t.act(&p.pm, "BenefitEnrolment", uid(&r_en), "end", json!({})).await;
+    assert_eq!(ended["status"], json!("Ended"));
+    assert!(mine(&ravi, &r_en["number"]).await.iter().all(|a| a["docstatus"] == json!(2)), "never paid: cancelled");
+    assert!(t.k.run_action(&p.pm, "BenefitEnrolment", uid(&r_en), "end", json!({})).await.is_err(), "ended once");
+
+    // 10. Asha's, paid for September, ends with September; October's slip has none of it.
+    t.act(&p.pm, "BenefitEnrolment", uid(&en), "end", json!({})).await;
+    for a in mine(&asha, &en["number"]).await {
+        assert_eq!((a["docstatus"].clone(), a["to_date"].clone()), (json!(1), json!("2026-09-30")), "ends with the last period paid");
+    }
+    p.run("2026-10-01", "2026-10-31", true).await;
+    let a_oct = p.slip(&asha, "2026-10-01").await;
+    assert_eq!((amount_of(&a_oct, "deductions", "HP"), amount_of(&a_oct, "employer_contributions", "HPE")), (Decimal::ZERO, Decimal::ZERO));
+    // 5. Ended, she may enrol in the same plan again.
+    let again = t.ins(&p.hr, "BenefitEnrolment", json!({"employee": asha["id"], "plan": health["id"]})).await;
+    t.k.delete(&p.hr, "BenefitEnrolment", uid(&again), None).await.expect("a draft goes");
+
+    // 11. Submitted and cancelled before any slip took it: both records cancelled.
+    let r2 = t.ins_submit(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": health["id"]})).await;
+    let r2 = t.get("BenefitEnrolment", uid(&r2)).await;
+    assert_eq!(mine(&ravi, &r2["number"]).await.len(), 2);
+    t.k.cancel(&p.hr, "BenefitEnrolment", uid(&r2), None).await.expect("cancelled before any slip");
+    assert_eq!(t.get("BenefitEnrolment", uid(&r2)).await["status"], json!("Cancelled"));
+    assert!(mine(&ravi, &r2["number"]).await.iter().all(|a| a["docstatus"] == json!(2)));
+
+    // 4. Two submits of one draft at once make one deduction.
+    let draft = t.ins(&p.hr, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": life["id"]})).await;
+    let (x, y) = tokio::join!(t.k.submit(&p.hr, "BenefitEnrolment", uid(&draft), None), t.k.submit(&p.hr, "BenefitEnrolment", uid(&draft), None));
+    assert!(x.is_ok() != y.is_ok(), "one submit: {x:?} {y:?}");
+    let draft = t.get("BenefitEnrolment", uid(&draft)).await;
+    assert_eq!(mine(&ravi, &draft["number"]).await.len(), 1, "the deduction once; the employer gives nothing here");
+
+    // 6 to 8. Enrolling oneself: only in the window or as a new joiner, only when eligible, only oneself.
+    let window = |name: &str, opens: i64, closes: i64, extra: Value| {
+        let mut v = obj(json!({"coverage_from": days_from(t, -30).to_string(), "coverage_to": days_from(t, 300).to_string(),
+                               "enrolment_opens": days_from(t, opens).to_string(), "enrolment_closes": days_from(t, closes).to_string(), "new_joiner_days": 30}));
+        v.extend(obj(extra));
+        plan(name, Value::Object(v))
+    };
+    let later = t.ins(&p.hr, "BenefitPlan", window("Later", 5, 10, json!({}))).await;
+    let past = t.ins(&p.hr, "BenefitPlan", window("Past", -10, -1, json!({}))).await;
+    let open = t.ins(&p.hr, "BenefitPlan", window("Open", -1, 5, json!({}))).await;
+    let contract = t.one("EmploymentType", json!({"employment_type_name": "Contract"})).await;
+    let contractors = t.ins(&p.hr, "BenefitPlan", window("Contractors", -1, 5, json!({"eligible_types": [{"employment_type": contract["id"]}]}))).await;
+    let waits = t.ins(&p.hr, "BenefitPlan", window("Waits", -1, 5, json!({"waiting_period_days": 30}))).await;
+    let draft_for = |who: &Ctx, e: &Doc, plan: &Doc| {
+        let v = json!({"employee": e["id"], "plan": plan["id"]});
+        let (t, who) = (t, who.clone());
+        async move { t.ins(&who, "BenefitEnrolment", v).await }
+    };
+    refused(
+        t.try_ins(&me, "BenefitEnrolment", json!({"employee": asha["id"], "plan": open["id"], "coverage_from": days_from(t, -1).to_string()})).await,
+        "cannot be before today",
+    );
+    for (pl, why) in [(&later, "closed"), (&past, "closed"), (&contractors, "not for your employment type")] {
+        let d = draft_for(&me, &asha, pl).await;
+        assert_eq!(d["coverage_from"], json!(t.admin.today().to_string()), "from today");
+        refused(t.k.submit(&me, "BenefitEnrolment", uid(&d), None).await, why);
+        if pl["id"] == later["id"] {
+            t.submit(&p.hr, "BenefitEnrolment", uid(&d)).await;
+        }
+    }
+    let ok = draft_for(&me, &asha, &open).await;
+    t.submit(&me, "BenefitEnrolment", uid(&ok)).await;
+    let nia = t.employee("Nia", json!({"user": "nia@hrben.test", "date_of_joining": days_from(t, -5).to_string()})).await;
+    let d = draft_for(&nia_u, &nia, &past).await;
+    t.submit(&nia_u, "BenefitEnrolment", uid(&d)).await;
+    let d = draft_for(&nia_u, &nia, &waits).await;
+    refused(t.k.submit(&nia_u, "BenefitEnrolment", uid(&d), None).await, &format!("you can enrol from {}", days_from(t, 25)));
+    forbidden(t.try_ins(&me, "BenefitEnrolment", json!({"employee": ravi["id"], "plan": open["id"]})).await);
+    assert!(t.k.get(&him, "BenefitEnrolment", uid(&ok), false).await.is_err(), "Ravi does not read Asha's");
+    assert_eq!(t.list(&him, "BenefitEnrolment", json!({})).await.len(), 3, "his own three");
+
+    // 13. Erased with her, her dependants go and the amounts stay.
+    t.k.erase_personal_data(&t.admin, "asha@hrben.test", "erasure request").await.expect("erased");
+    let gone = t.get("BenefitEnrolment", uid(&en)).await;
+    assert_eq!((gone["dependants"].clone(), dec(&gone["employee_contribution"])), (json!([]), n("900")));
+}
+
+/// hr-10: overtime under a rule that pays: one additional salary per approved request, hours x multiplier x (the
+/// assignment's base / the rule's hours in a pay period) at the currency's precision, in the first period not yet paid;
+/// taken back by cancelling the request until a slip paid it.
+async fn overtime_pay_scenario() {
+    let p = P::new("hrotp").await;
+    let t = &p.t;
+    let maya = t.user("maya@hrotp.test", &["Employee", "Leave Approver"]).await;
+    let me = t.user("asha@hrotp.test", &["Employee"]).await;
+    let him = t.user("ravi@hrotp.test", &["Employee"]).await;
+    let day = t.ins(&t.admin, "ShiftType", json!({"shift_name": "Day", "start_time": "09:00", "end_time": "17:00"})).await;
+    let boss = t.employee("Maya", json!({"user": "maya@hrotp.test"})).await;
+    let asha = p.hire("Asha", "100000").await;
+    t.k.update(&t.admin, "Employee", uid(&asha), obj(json!({"user": "asha@hrotp.test", "reports_to": boss["id"], "default_shift": day["id"]})), None)
+        .await
+        .expect("Asha");
+    let ravi = t.employee("Ravi", json!({"user": "ravi@hrotp.test", "reports_to": boss["id"], "default_shift": day["id"]})).await;
+    let ot = t
+        .ins(
+            &p.pm,
+            "SalaryComponent",
+            json!({"component_name": "Overtime", "abbr": "OT", "component_type": "Earning", "depends_on_payment_days": false, "is_tax_applicable": true}),
+        )
+        .await;
+    let ded = t.one("SalaryComponent", json!({"abbr": "PF"})).await;
+    let rule = |extra: Value| {
+        let mut v = obj(json!({"rule_name": "Paid overtime", "company": t.c(), "day_kind": "Working Day", "compensation": "Pay", "multiplier": "1.5",
+                               "pay_salary_component": ot["id"], "pay_hours_per_period": "208"}));
+        v.extend(obj(extra));
+        Value::Object(v)
+    };
+    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"pay_salary_component": ded["id"]}))).await, "component_type must be \"Earning\"");
+    refused(t.try_ins(&t.admin, "OvertimeRule", rule(json!({"compensation": "Time Off"}))).await, "leave_type");
+    t.ins(&t.admin, "OvertimeRule", rule(json!({}))).await;
+    let worked = |e: &Doc, on: &str| {
+        let v = json!({"employee": e["id"], "attendance_date": on, "status": "Present", "shift": day["id"], "working_hours": "11"});
+        async move { t.ins_submit(&t.admin, "Attendance", v).await }
+    };
+    let ask = |who: &Ctx, e: &Doc, on: &str, hours: &str| {
+        let (who, v) = (who.clone(), json!({"employee": e["id"], "work_date": on, "hours": hours}));
+        async move { t.ins(&who, "OvertimeRequest", v).await }
+    };
+    let paid_by = |r: &Doc| {
+        let number = r["number"].clone();
+        let e = r["employee"].clone();
+        async move {
+            let mut out = Vec::new();
+            for a in t.list(&t.admin, "AdditionalSalary", json!({"employee": e})).await {
+                let a = t.get("AdditionalSalary", uid(&a)).await;
+                if a["ref_docname"] == number {
+                    out.push(a);
+                }
+            }
+            out
+        }
+    };
+    for on in ["2026-09-14", "2026-09-15", "2026-09-16"] {
+        worked(&asha, on).await;
+    }
+    worked(&ravi, "2026-09-14").await;
+
+    // Approved: 2 h x 1.5 x 100,000 / 208 = 1,442.3077 is paid as 1,442.31 with September, once.
+    let r1 = ask(&me, &asha, "2026-09-14", "2").await;
+    t.trans(&maya, "OvertimeRequest", uid(&r1), "Approve").await.expect("approve");
+    let r1 = t.get("OvertimeRequest", uid(&r1)).await;
+    assert_eq!((r1["status"].clone(), dec(&r1["pay_amount"]), r1["days_credited"].clone()), (json!("Approved"), n("1442.31"), Value::Null));
+    let a1 = paid_by(&r1).await;
+    assert_eq!(a1.len(), 1);
+    assert_eq!(
+        (a1[0]["id"].clone(), a1[0]["salary_component"].clone(), dec(&a1[0]["amount"]), a1[0]["payroll_date"].clone(), a1[0]["docstatus"].clone()),
+        (r1["pay_additional_salary"].clone(), ot["id"].clone(), n("1442.31"), json!("2026-09-14"), json!(1))
+    );
+    assert_eq!(a1[0]["recurring"], json!(false));
+
+    // Two approvals at once pay once.
+    let r2 = ask(&me, &asha, "2026-09-15", "1").await;
+    let (x, y) = tokio::join!(t.trans(&maya, "OvertimeRequest", uid(&r2), "Approve"), t.trans(&maya, "OvertimeRequest", uid(&r2), "Approve"));
+    assert!(x.is_ok() != y.is_ok(), "one approval: {x:?} {y:?}");
+    let r2 = t.get("OvertimeRequest", uid(&r2)).await;
+    assert_eq!((paid_by(&r2).await.len(), dec(&r2["pay_amount"])), (1, n("721.15")));
+
+    // No assignment on the day: nothing is approved.
+    let rr = ask(&him, &ravi, "2026-09-14", "1").await;
+    refused(t.trans(&maya, "OvertimeRequest", uid(&rr), "Approve").await, "no salary structure assignment");
+    assert_eq!(t.get("OvertimeRequest", uid(&rr)).await["status"], json!("Open"));
+
+    // September's slip pays both; once paid, the request cannot be cancelled.
+    p.run("2026-09-01", "2026-09-30", true).await;
+    assert_eq!(amount_of(&p.slip(&asha, "2026-09-01").await, "earnings", "OT"), n("2163.46"));
+    refused(t.trans(&maya, "OvertimeRequest", uid(&r1), "Cancel").await, "already paid");
+    assert_eq!(t.get("OvertimeRequest", uid(&r1)).await["status"], json!("Approved"));
+
+    // Asked after September was paid: paid from the first day not yet paid; cancelled before October's slip, taken back.
+    let r3 = ask(&me, &asha, "2026-09-16", "1").await;
+    t.trans(&maya, "OvertimeRequest", uid(&r3), "Approve").await.expect("approve");
+    let r3 = t.get("OvertimeRequest", uid(&r3)).await;
+    assert_eq!(paid_by(&r3).await[0]["payroll_date"], json!("2026-10-01"));
+    t.trans(&maya, "OvertimeRequest", uid(&r3), "Cancel").await.expect("cancel before it is paid");
+    let r3 = t.get("OvertimeRequest", uid(&r3)).await;
+    assert_eq!((r3["status"].clone(), paid_by(&r3).await[0]["docstatus"].clone()), (json!("Cancelled"), json!(2)));
+    p.run("2026-10-01", "2026-10-31", true).await;
+    assert_eq!(amount_of(&p.slip(&asha, "2026-10-01").await, "earnings", "OT"), Decimal::ZERO, "taken back");
+}
+
 fn loan_row(s: &Doc) -> Option<(Decimal, Decimal, String)> {
     s["loans"].as_array().unwrap().first().map(|r| (dec(&r["principal"]), dec(&r["interest"]), r["note"].as_str().unwrap_or("").to_string()))
 }
@@ -5732,24 +6324,28 @@ async fn place_scenario() {
         .ins(&t.admin, "Branch", json!({"branch_name": "Plant", "latitude": "10.5", "longitude": "20.25", "radius": 200, "check_in_place_rule": "Refuse"}))
         .await;
     let emp = t.employee("Geo", json!({"user": "geo@hrgeo.test", "branch": site["id"]})).await;
+    // S13-A2 (the lead, 2 Dec): "the seven-day check-in rule applies to every caller, screens and the API alike (one path
+    // for people and agents)": her own check-ins are of the last few days, not fixed November dates.
+    let day = |back: i64| (chrono::Utc::now() - chrono::Duration::days(back)).format("%Y-%m-%d").to_string();
+    let (d2, d3, d4, d5) = (format!("{}T09:00:00Z", day(4)), format!("{}T09:00:00Z", day(3)), day(2), format!("{}T09:00:00Z", day(1)));
     let punch = |time: &str, extra: Value| {
         let mut v = obj(json!({"employee": emp["id"], "log_type": "IN", "log_time": time}));
         v.extend(obj(extra));
         Value::Object(v)
     };
     let inside = t
-        .ins(&me, "EmployeeCheckin", punch("2026-11-02T09:00:00Z", json!({"latitude": "10.5009", "longitude": "20.25", "accuracy": "15", "photo": "https://files.example.test/selfie.jpg", "device_mark": "browser"})))
+        .ins(&me, "EmployeeCheckin", punch(&d2, json!({"latitude": "10.5009", "longitude": "20.25", "accuracy": "15", "photo": "https://files.example.test/selfie.jpg", "device_mark": "browser"})))
         .await;
     assert_eq!((inside["place_check"].clone(), dec(&inside["distance"])), (json!("Inside"), n("85")), "100 m less 15 m of accuracy");
-    refused(t.try_ins(&me, "EmployeeCheckin", punch("2026-11-03T09:00:00Z", json!({"latitude": "10.51", "longitude": "20.25"}))).await, "1112 metres away");
-    refused(t.try_ins(&me, "EmployeeCheckin", punch("2026-11-04T09:00:00Z", json!({}))).await, "without a position");
+    refused(t.try_ins(&me, "EmployeeCheckin", punch(&d3, json!({"latitude": "10.51", "longitude": "20.25"}))).await, "1112 metres away");
+    refused(t.try_ins(&me, "EmployeeCheckin", punch(&format!("{d4}T09:00:00Z"), json!({}))).await, "without a position");
     // HR records a punch without a position.
-    let by_hr = t.ins(&t.admin, "EmployeeCheckin", punch("2026-11-04T09:05:00Z", json!({}))).await;
+    let by_hr = t.ins(&t.admin, "EmployeeCheckin", punch(&format!("{d4}T09:05:00Z"), json!({}))).await;
     assert!(by_hr["place_check"].is_null());
     // The shift only warns: outside is kept and marked.
     let shift = t.ins(&t.admin, "ShiftType", json!({"shift_name": "Field", "start_time": "09:00", "end_time": "18:00", "check_in_place_rule": "Warn"})).await;
     t.k.update(&t.admin, "Employee", uid(&emp), obj(json!({"default_shift": shift["id"]})), None).await.unwrap();
-    let outside = t.ins(&me, "EmployeeCheckin", punch("2026-11-05T09:00:00Z", json!({"latitude": "10.51", "longitude": "20.25"}))).await;
+    let outside = t.ins(&me, "EmployeeCheckin", punch(&d5, json!({"latitude": "10.51", "longitude": "20.25"}))).await;
     assert_eq!(outside["place_check"], json!("Outside"));
 }
 

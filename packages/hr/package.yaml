@@ -1,5 +1,5 @@
 package: hr
-version: 0.13.2
+version: 0.14.0
 label: Human Resources
 description: Employees and organization, holiday lists, shifts and attendance from check-ins, leave with an approval workflow and a leave ledger, recruitment, appraisals and the employee lifecycle.
 depends: [core]
@@ -372,6 +372,22 @@ backfills:
   # which is where HR left them. A cycle that already holds appraisals is In Progress.
   - {name: appraisal_stage, entity: Appraisal, needs: "t.stage is null and t.docstatus < 2", set: "stage = case when t.docstatus = 1 then 'Done' else 'Manager Review' end"}
   - {name: appraisal_cycle_started, entity: AppraisalCycle, needs: "t.status = 'Not Started' and exists (select 1 from e_appraisal a where a.tenant_id = t.tenant_id and a.appraisal_cycle = t.id and a.docstatus < 2)", set: "status = 'In Progress'"}
+# A time clock that calls out over HTTPS, offered turned off: an administrator gives its token and edits the pointers
+# to the clock's shape. Each punch becomes a check-in found by the device user id; one sent twice is one.
+connections:
+  - name: hr_attendance_device
+    label: Attendance clock (calls in)
+    description:
+      # The clock only calls in; Ferrum calls it for nothing, so its address is a placeholder.
+      base: https://clock.invalid
+      inbound:
+        verify: {type: token, header: authorization, secret: token}
+        map:
+          entity: EmployeeCheckin
+          items_at: /punches
+          by: {employee_device_id: item.user, log_time: item.time}
+          create: {log_type: item.kind, device_id: item.device}
+          outside: true
 handover:
   - {entity: Employee, field: leave_approver}
   - {entity: Employee, field: expense_approver}
@@ -531,15 +547,15 @@ messages:
   - key: hr.overtime_decided
     label: Overtime decided
     entity: OvertimeRequest
-    values: [outcome, days]
+    values: [outcome, days, amount]
     languages:
       en:
         email:
           subject: "Your overtime on {{ doc.work_date }}"
-          body: "<p>{% if values.outcome == 'approved' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.days }} days of time off are credited.{% else %}Your overtime on {{ doc.work_date }} was rejected.{% endif %}</p>"
+          body: "<p>{% if values.outcome == 'approved' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.days }} days of time off are credited.{% endif %}{% if values.outcome == 'paid' %}Your {{ doc.hours }} hours of overtime on {{ doc.work_date }} are approved: {{ values.amount }} is added to your next pay.{% endif %}{% if values.outcome == 'rejected' %}Your overtime on {{ doc.work_date }} was rejected.{% endif %}</p>"
         inapp:
           title: "Your overtime on {{ doc.work_date }}"
-          text: "{% if values.outcome == 'approved' %}Approved: {{ values.days }} days of time off.{% else %}Rejected.{% endif %}"
+          text: "{% if values.outcome == 'approved' %}Approved: {{ values.days }} days of time off.{% endif %}{% if values.outcome == 'paid' %}Approved: {{ values.amount }} with your next pay.{% endif %}{% if values.outcome == 'rejected' %}Rejected.{% endif %}"
   - key: hr.letter_issued
     label: Letter or certificate sent
     values: [serial]

@@ -1,6 +1,6 @@
 id: hr
 name: HR and Payroll
-version: 0.25.3
+version: 0.26.0
 publisher: cbferrum
 summary: Employees, attendance, shifts, leave, recruitment, appraisals, salary structures and payroll
 description: README.md
@@ -22,6 +22,8 @@ contributes:
       description: Your leave and check-ins, approvals, the team calendar and the people directory; employees, attendance, recruitment and payroll
       icon: users
       color: "#0e7490"
+      # A person's home (checking in and out) opens without a connection, so it may be installed on a phone.
+      installable: true
       roles: [HR Manager, HR User, Employee, Leave Approver, Payroll Manager]
   shell.open:
     # HR's and payroll's records, and those the hr-erp connector adds (expense claims, payroll's
